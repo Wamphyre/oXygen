@@ -1,4 +1,5 @@
 #include "InferenceEngine.h"
+#include "../DSP/FourBandCrossover.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -85,22 +86,47 @@ namespace oxygen
             return -0.691f + meanSquareToDbSafe(meanSquare);
         }
 
+        juce::dsp::IIR::Coefficients<double>::Ptr makeKWeightingShelf(double sampleRate)
+        {
+            constexpr double frequency = 1681.974450955533;
+            constexpr double gainDb = 3.999843853973347;
+            constexpr double q = 0.7071752369554196;
+            constexpr double vbExponent = 0.4996667741545416;
+            const auto k = std::tan(juce::MathConstants<double>::pi * frequency / sampleRate);
+            const auto vh = std::pow(10.0, gainDb / 20.0);
+            const auto vb = std::pow(vh, vbExponent);
+            const auto a0 = 1.0 + k / q + k * k;
+            return new juce::dsp::IIR::Coefficients<double>(
+                (vh + vb * k / q + k * k) / a0,
+                2.0 * (k * k - vh) / a0,
+                (vh - vb * k / q + k * k) / a0,
+                1.0,
+                2.0 * (k * k - 1.0) / a0,
+                (1.0 - k / q + k * k) / a0);
+        }
+
+        juce::dsp::IIR::Coefficients<double>::Ptr makeKWeightingHighPass(double sampleRate)
+        {
+            constexpr double frequency = 38.13547087602444;
+            constexpr double q = 0.5003270373238773;
+            const auto k = std::tan(juce::MathConstants<double>::pi * frequency / sampleRate);
+            const auto a0 = 1.0 + k / q + k * k;
+            return new juce::dsp::IIR::Coefficients<double>(
+                1.0 / a0, -2.0 / a0, 1.0 / a0,
+                1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0);
+        }
+
         std::pair<float, float> measureProgramLoudness(const juce::AudioBuffer<float>& recentAudio,
                                                        int numChannels,
                                                        int numSamples,
                                                        double sampleRate)
         {
             using Filter = juce::dsp::IIR::Filter<double>;
-            using Coefficients = juce::dsp::IIR::Coefficients<double>;
-
             std::array<Filter, 2> highPassFilters;
             std::array<Filter, 2> highShelfFilters;
 
-            const auto highPassCoefficients = Coefficients::makeHighPass(sampleRate, 38.0, 0.5);
-            const auto highShelfCoefficients = Coefficients::makeHighShelf(sampleRate,
-                                                                           1500.0,
-                                                                           0.70710678,
-                                                                           juce::Decibels::decibelsToGain(4.0));
+            const auto highPassCoefficients = makeKWeightingHighPass(sampleRate);
+            const auto highShelfCoefficients = makeKWeightingShelf(sampleRate);
 
             std::vector<double> weightedEnergy((size_t) numSamples, 0.0);
 
@@ -131,12 +157,10 @@ namespace oxygen
             std::vector<double> gatedMeanSquares;
             float shortTermLufs = -100.0f;
 
-            for (int start = 0; start < numSamples; start += integratedStep)
+            for (int start = 0; start + integratedWindow <= numSamples; start += integratedStep)
             {
-                const int end = juce::jmin(numSamples, start + integratedWindow);
+                const int end = start + integratedWindow;
                 const int blockSize = end - start;
-                if (blockSize <= 0)
-                    break;
 
                 const double blockEnergy = prefixEnergy[(size_t) end] - prefixEnergy[(size_t) start];
                 const double blockMeanSquare = blockEnergy / (double) blockSize;
@@ -145,14 +169,21 @@ namespace oxygen
                 if (blockLufs > -70.0f)
                     gatedMeanSquares.push_back(blockMeanSquare);
 
-                const int shortTermEnd = juce::jmin(numSamples, start + shortTermWindow);
-                const int shortTermSize = shortTermEnd - start;
-                if (shortTermSize > 0)
+            }
+
+            if (numSamples >= shortTermWindow)
+            {
+                for (int start = 0; start + shortTermWindow <= numSamples; start += integratedStep)
                 {
-                    const double shortTermEnergy = prefixEnergy[(size_t) shortTermEnd] - prefixEnergy[(size_t) start];
+                    const int end = start + shortTermWindow;
+                    const double energy = prefixEnergy[(size_t) end] - prefixEnergy[(size_t) start];
                     shortTermLufs = juce::jmax(shortTermLufs,
-                                               loudnessMeanSquareToLufs(shortTermEnergy / (double) shortTermSize));
+                                               loudnessMeanSquareToLufs(energy / (double) shortTermWindow));
                 }
+            }
+            else if (numSamples > 0)
+            {
+                shortTermLufs = loudnessMeanSquareToLufs(prefixEnergy.back() / (double) numSamples);
             }
 
             float integratedLufs = -100.0f;
@@ -244,6 +275,38 @@ namespace oxygen
                 starts.push_back(lastStart);
 
             return starts;
+        }
+
+        float weightedMedian(const std::vector<std::array<float, eqBandCount>>& profiles,
+                             const std::vector<float>& weights,
+                             int band)
+        {
+            std::vector<std::pair<float, float>> values;
+            values.reserve(profiles.size());
+            float totalWeight = 0.0f;
+            for (size_t index = 0; index < profiles.size(); ++index)
+            {
+                const auto weight = juce::jmax(0.0f, weights[index]);
+                values.emplace_back(profiles[index][static_cast<size_t>(band)], weight);
+                totalWeight += weight;
+            }
+
+            if (values.empty() || totalWeight <= 0.0f)
+                return -100.0f;
+
+            std::sort(values.begin(), values.end(), [](const auto& a, const auto& b)
+            {
+                return a.first < b.first;
+            });
+            const auto midpoint = totalWeight * 0.5f;
+            float accumulated = 0.0f;
+            for (const auto& [value, weight] : values)
+            {
+                accumulated += weight;
+                if (accumulated >= midpoint)
+                    return value;
+            }
+            return values.back().first;
         }
 
         std::array<float, eqBandCount> smoothBandProfile(std::array<float, eqBandCount> profile)
@@ -538,9 +601,11 @@ namespace oxygen
             if (sumMid2 > 1.0e-12)
                 features.sideRatio = std::sqrt((float) (sumSide2 / sumMid2));
 
-            constexpr int fftOrder = 12;
-            constexpr int fftSize = 1 << fftOrder;
-            constexpr int hopSize = fftSize / 4;
+            int fftOrder = 10;
+            while (fftOrder < 14 && (1 << (fftOrder + 1)) <= numSamples)
+                ++fftOrder;
+            const int fftSize = 1 << fftOrder;
+            const int hopSize = fftSize / 4;
             juce::dsp::FFT fft(fftOrder);
             juce::dsp::WindowingFunction<float> window(fftSize, juce::dsp::WindowingFunction<float>::hann);
             std::array<double, eqBandCount> eqBandEnergy {};
@@ -560,20 +625,29 @@ namespace oxygen
             const auto frameStarts = makeFrameStarts(numSamples, fftSize, hopSize);
             frameBandProfiles.reserve(frameStarts.size());
             frameWeights.reserve(frameStarts.size());
+            std::vector<float> fftLeft(static_cast<size_t>(fftSize * 2), 0.0f);
+            std::vector<float> fftRight(static_cast<size_t>(fftSize * 2), 0.0f);
 
             for (const int startSample : frameStarts)
             {
-                std::array<float, fftSize * 2> fftData {};
+                std::fill(fftLeft.begin(), fftLeft.end(), 0.0f);
+                std::fill(fftRight.begin(), fftRight.end(), 0.0f);
                 std::array<double, eqBandCount> frameBandEnergy {};
+                std::array<int, eqBandCount> frameBandBinCount {};
                 std::array<double, 4> frameMacroBandEnergy {};
+                std::array<int, 4> frameMacroBandBinCount {};
+                std::array<double, 3> frameBalanceEnergy {};
+                std::array<int, 3> frameBalanceBinCount {};
                 double frameMeanSquare = 0.0;
 
                 for (int i = 0; i < fftSize; ++i)
                 {
                     const int sampleIndex = juce::jmin(startSample + i, numSamples - 1);
-                    const float mono = 0.5f * (left[sampleIndex] + right[sampleIndex]);
-                    fftData[(size_t) i] = mono;
-                    frameMeanSquare += (double) mono * mono;
+                    const auto l = left[sampleIndex];
+                    const auto r = right[sampleIndex];
+                    fftLeft[static_cast<size_t>(i)] = l;
+                    fftRight[static_cast<size_t>(i)] = r;
+                    frameMeanSquare += 0.5 * ((double) l * l + (double) r * r);
                 }
 
                 const float frameRmsDb = meanSquareToDbSafe(frameMeanSquare / (double) fftSize);
@@ -582,8 +656,10 @@ namespace oxygen
                 if (frameWeight <= 0.01f)
                     continue;
 
-                window.multiplyWithWindowingTable(fftData.data(), fftSize);
-                fft.performFrequencyOnlyForwardTransform(fftData.data());
+                window.multiplyWithWindowingTable(fftLeft.data(), fftSize);
+                window.multiplyWithWindowingTable(fftRight.data(), fftSize);
+                fft.performFrequencyOnlyForwardTransform(fftLeft.data());
+                fft.performFrequencyOnlyForwardTransform(fftRight.data());
 
                 size_t bandIndex = 0;
                 for (int bin = 1; bin < fftSize / 2; ++bin)
@@ -592,50 +668,81 @@ namespace oxygen
                     if (freq < 20.0f || freq > maxAnalysisFreq)
                         continue;
 
-                    const double energy = (double) fftData[(size_t) bin] * fftData[(size_t) bin];
+                    const auto leftMagnitude = fftLeft[static_cast<size_t>(bin)];
+                    const auto rightMagnitude = fftRight[static_cast<size_t>(bin)];
+                    const double energy = 0.5 * ((double) leftMagnitude * leftMagnitude
+                                                + (double) rightMagnitude * rightMagnitude);
 
                     if (freq < 120.0f)
                     {
-                        lowEnergy += energy * frameWeight;
                         frameMacroBandEnergy[0] += energy;
+                        ++frameMacroBandBinCount[0];
                     }
                     else if (freq < 1400.0f)
                     {
                         frameMacroBandEnergy[1] += energy;
+                        ++frameMacroBandBinCount[1];
                     }
                     else if (freq < 6000.0f)
                     {
                         frameMacroBandEnergy[2] += energy;
+                        ++frameMacroBandBinCount[2];
                     }
                     else
                     {
                         frameMacroBandEnergy[3] += energy;
+                        ++frameMacroBandBinCount[3];
                     }
 
-                    if (freq >= 120.0f && freq < 4000.0f)
-                        midEnergy += energy * frameWeight;
+                    if (freq < 120.0f)
+                    {
+                        frameBalanceEnergy[0] += energy;
+                        ++frameBalanceBinCount[0];
+                    }
+                    else if (freq < 4000.0f)
+                    {
+                        frameBalanceEnergy[1] += energy;
+                        ++frameBalanceBinCount[1];
+                    }
                     else if (freq >= 4000.0f)
-                        highEnergy += energy * frameWeight;
+                    {
+                        frameBalanceEnergy[2] += energy;
+                        ++frameBalanceBinCount[2];
+                    }
 
                     while (bandIndex + 1 < (size_t) eqBandCount && freq >= eqBandEdges[bandIndex + 1])
                         ++bandIndex;
 
                     if (freq >= eqBandEdges[bandIndex] && freq < eqBandEdges[bandIndex + 1])
                     {
-                        eqBandEnergy[bandIndex] += energy * frameWeight;
                         frameBandEnergy[bandIndex] += energy;
+                        ++frameBandBinCount[bandIndex];
                     }
                 }
 
                 spectralWeightSum += frameWeight;
+                const auto meanEnergy = [](double energy, int count)
+                {
+                    return count > 0 ? energy / static_cast<double>(count) : 1.0e-12;
+                };
+                lowEnergy += meanEnergy(frameBalanceEnergy[0], frameBalanceBinCount[0]) * frameWeight;
+                midEnergy += meanEnergy(frameBalanceEnergy[1], frameBalanceBinCount[1]) * frameWeight;
+                highEnergy += meanEnergy(frameBalanceEnergy[2], frameBalanceBinCount[2]) * frameWeight;
 
                 std::array<float, eqBandCount> frameBandDb {};
                 for (int band = 0; band < eqBandCount; ++band)
-                    frameBandDb[(size_t) band] = meanSquareToDbSafe(frameBandEnergy[(size_t) band]);
+                {
+                    const auto energy = meanEnergy(frameBandEnergy[static_cast<size_t>(band)],
+                                                   frameBandBinCount[static_cast<size_t>(band)]);
+                    eqBandEnergy[static_cast<size_t>(band)] += energy * frameWeight;
+                    frameBandDb[static_cast<size_t>(band)] = meanSquareToDbSafe(energy);
+                }
 
                 std::array<float, 4> frameMacroBandDb {};
                 for (int band = 0; band < 4; ++band)
-                    frameMacroBandDb[(size_t) band] = meanSquareToDbSafe(frameMacroBandEnergy[(size_t) band]);
+                    frameMacroBandDb[static_cast<size_t>(band)] = meanSquareToDbSafe(
+                        meanEnergy(frameMacroBandEnergy[static_cast<size_t>(band)],
+                                   frameMacroBandBinCount[static_cast<size_t>(band)]));
 
                 if (hasPreviousMotionFrame)
                 {
@@ -657,7 +764,7 @@ namespace oxygen
                 frameWeights.push_back(frameWeight);
             }
 
-            const double normalizationWeight = juce::jmax(1.0, spectralWeightSum);
+            const double normalizationWeight = juce::jmax(1.0e-9, spectralWeightSum);
             const float lowDb = meanSquareToDbSafe(lowEnergy / normalizationWeight);
             const float midDb = meanSquareToDbSafe(midEnergy / normalizationWeight);
             const float highDb = meanSquareToDbSafe(highEnergy / normalizationWeight);
@@ -666,7 +773,11 @@ namespace oxygen
 
             std::array<float, eqBandCount> bandDb {};
             for (int band = 0; band < eqBandCount; ++band)
-                bandDb[(size_t) band] = meanSquareToDbSafe(eqBandEnergy[(size_t) band] / normalizationWeight);
+            {
+                bandDb[static_cast<size_t>(band)] = frameBandProfiles.empty()
+                    ? meanSquareToDbSafe(eqBandEnergy[static_cast<size_t>(band)] / normalizationWeight)
+                    : weightedMedian(frameBandProfiles, frameWeights, band);
+            }
 
             const auto smoothedBandDb = smoothBandProfile(bandDb);
             features.eqBandProfileDb = smoothedBandDb;
@@ -731,23 +842,14 @@ namespace oxygen
                 }
             }
 
-            juce::dsp::LinkwitzRileyFilter<float> crossoverLowMid;
-            juce::dsp::LinkwitzRileyFilter<float> crossoverMidHigh;
-            juce::dsp::LinkwitzRileyFilter<float> crossoverHigh;
+            dsp::FourBandCrossover<float> analysisCrossover;
             juce::dsp::ProcessSpec analysisSpec;
             analysisSpec.sampleRate = sampleRate;
             analysisSpec.maximumBlockSize = 1;
             analysisSpec.numChannels = 2;
 
-            crossoverLowMid.prepare(analysisSpec);
-            crossoverMidHigh.prepare(analysisSpec);
-            crossoverHigh.prepare(analysisSpec);
-            crossoverLowMid.reset();
-            crossoverMidHigh.reset();
-            crossoverHigh.reset();
-            crossoverLowMid.setCutoffFrequency(120.0f);
-            crossoverMidHigh.setCutoffFrequency(1400.0f);
-            crossoverHigh.setCutoffFrequency(6000.0f);
+            analysisCrossover.prepare(analysisSpec);
+            analysisCrossover.setCrossovers(120.0f, 1400.0f, 6000.0f);
 
             std::array<double, 4> bandSumL2 {};
             std::array<double, 4> bandSumR2 {};
@@ -758,32 +860,18 @@ namespace oxygen
 
             for (int sample = 0; sample < numSamples; ++sample)
             {
-                float splitBandL[4] {};
-                float splitBandR[4] {};
+                std::array<float, 4> splitBandL {};
+                std::array<float, 4> splitBandR {};
 
                 for (int channel = 0; channel < numChannels; ++channel)
                 {
                     const float input = (channel == 0) ? left[sample] : right[sample];
-                    float lowPath = 0.0f;
-                    float highPath = 0.0f;
-                    float low = 0.0f;
-                    float lowMid = 0.0f;
-                    float highMid = 0.0f;
-                    float high = 0.0f;
-
-                    crossoverMidHigh.processSample(channel, input, lowPath, highPath);
-                    crossoverLowMid.processSample(channel, lowPath, low, lowMid);
-                    crossoverHigh.processSample(channel, highPath, highMid, high);
-
-                    float* bandStorage = (channel == 0) ? splitBandL : splitBandR;
-                    bandStorage[0] = low;
-                    bandStorage[1] = lowMid;
-                    bandStorage[2] = highMid;
-                    bandStorage[3] = high;
+                    auto& bandStorage = (channel == 0) ? splitBandL : splitBandR;
+                    analysisCrossover.processSample(channel, input, bandStorage);
                 }
 
                 if (numChannels == 1)
-                    std::copy(std::begin(splitBandL), std::end(splitBandL), std::begin(splitBandR));
+                    splitBandR = splitBandL;
 
                 for (int band = 0; band < 4; ++band)
                 {
@@ -1509,25 +1597,16 @@ namespace oxygen
 
     bool InferenceEngine::loadModel(const juce::File& modelFile)
     {
+        modelLoaded = false;
         if (!modelFile.existsAsFile())
             return false;
 
-        try
-        {
-            // Ort::SessionOptions sessionOptions;
-            // sessionOptions.SetIntraOpNumThreads(1);
-            // sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
-
-            // pImpl->session = std::make_unique<Ort::Session>(pImpl->env, modelFile.getFullPathName().toWideCharPointer(), sessionOptions);
-
-            modelLoaded = true;
-            return true;
-        }
-        catch (const std::exception& e)
-        {
-            juce::Logger::writeToLog("Error loading ONNX model: " + juce::String(e.what()));
-            return false;
-        }
+        // The current build deliberately uses the deterministic analysis path.
+        // Do not report a model as loaded until ONNX Runtime and a real session
+        // are linked; the former stub silently returned heuristic results.
+        juce::Logger::writeToLog("ONNX Runtime is not enabled; using deterministic mastering analysis for "
+                                 + modelFile.getFileName());
+        return false;
     }
 
     MasteringParameters InferenceEngine::predict(const std::vector<float>& audioFeatures)

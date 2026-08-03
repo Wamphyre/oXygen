@@ -6,6 +6,8 @@ namespace oxygen
 {
     namespace
     {
+        constexpr double widthSmoothingSeconds = 0.050;
+        constexpr double crossoverSmoothingSeconds = 0.040;
         constexpr float minCrossoverSpacingHz = 20.0f;
 
         struct CrossoverSet
@@ -17,20 +19,27 @@ namespace oxygen
 
         CrossoverSet sanitizeCrossovers(float sampleRate, float lowMid, float midHigh, float high)
         {
-            const float nyquist = juce::jmax(60.0f, sampleRate * 0.45f);
-            const float lowMidMax = juce::jmax(20.0f, nyquist - (2.0f * minCrossoverSpacingHz));
+            const float nyquist = juce::jmax(80.0f, sampleRate * 0.45f);
+            CrossoverSet result;
+            result.lowMid = juce::jlimit(20.0f, nyquist - 2.0f * minCrossoverSpacingHz, lowMid);
+            result.midHigh = juce::jlimit(result.lowMid + minCrossoverSpacingHz,
+                                          nyquist - minCrossoverSpacingHz,
+                                          midHigh);
+            result.high = juce::jlimit(result.midHigh + minCrossoverSpacingHz, nyquist, high);
+            return result;
+        }
 
-            CrossoverSet sanitized;
-            sanitized.lowMid = juce::jlimit(20.0f, lowMidMax, lowMid);
+        template <typename SampleType>
+        SampleType timeCoefficient(double sampleRate, double seconds)
+        {
+            return static_cast<SampleType>(std::exp(-1.0 / juce::jmax(1.0, sampleRate * seconds)));
+        }
 
-            const float midHighMin = juce::jmin(nyquist - minCrossoverSpacingHz, sanitized.lowMid + minCrossoverSpacingHz);
-            const float midHighMax = juce::jmax(midHighMin, nyquist - minCrossoverSpacingHz);
-            sanitized.midHigh = juce::jlimit(midHighMin, midHighMax, midHigh);
-
-            const float highMin = juce::jmin(nyquist, sanitized.midHigh + minCrossoverSpacingHz);
-            sanitized.high = juce::jlimit(highMin, nyquist, high);
-
-            return sanitized;
+        template <typename SampleType>
+        void ensureBufferSize(juce::AudioBuffer<SampleType>& buffer, int channels, int samples)
+        {
+            if (buffer.getNumChannels() != channels || buffer.getNumSamples() < samples)
+                buffer.setSize(channels, samples, false, false, true);
         }
     }
 
@@ -38,228 +47,253 @@ namespace oxygen
         : MasteringModule("Stereo Imager"),
           apvts(*this, nullptr, "Parameters", createParameterLayout())
     {
-        crossoverLowMid.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
-        crossoverMidHigh.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
-        crossoverHigh.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
     }
 
-    StereoImagerModule::~StereoImagerModule()
-    {
-    }
+    StereoImagerModule::~StereoImagerModule() = default;
 
     juce::AudioProcessorValueTreeState::ParameterLayout StereoImagerModule::createParameterLayout()
     {
         juce::AudioProcessorValueTreeState::ParameterLayout layout;
-        
-        // Crossovers
-        layout.add(std::make_unique<juce::AudioParameterFloat>("LowMidX", "Low-Mid Xover", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("LowMidX", "Low-Mid Xover",
             juce::NormalisableRange<float>(20.0f, 1000.0f, 1.0f, 0.5f), 200.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>("MidHighX", "Mid-High Xover", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("MidHighX", "Mid-High Xover",
             juce::NormalisableRange<float>(500.0f, 5000.0f, 1.0f, 0.5f), 2000.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>("HighX", "High Xover", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("HighX", "High Xover",
             juce::NormalisableRange<float>(2000.0f, 15000.0f, 1.0f, 0.5f), 8000.0f));
 
-        // Width per band (0.0 = Mono, 1.0 = Normal, 2.0 = Extra Wide)
-        layout.add(std::make_unique<juce::AudioParameterFloat>("LowWidth", "Low Width", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("LowWidth", "Low Width",
             juce::NormalisableRange<float>(0.0f, 2.0f, 0.01f), 1.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>("LowMidWidth", "Low-Mid Width", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("LowMidWidth", "Low-Mid Width",
             juce::NormalisableRange<float>(0.0f, 2.0f, 0.01f), 1.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>("HighMidWidth", "High-Mid Width", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("HighMidWidth", "High-Mid Width",
             juce::NormalisableRange<float>(0.0f, 2.0f, 0.01f), 1.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>("HighWidth", "High Width", 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("HighWidth", "High Width",
             juce::NormalisableRange<float>(0.0f, 2.0f, 0.01f), 1.0f));
-            
         layout.add(std::make_unique<juce::AudioParameterBool>("Bypass", "Bypass", false));
-
         return layout;
     }
 
     void StereoImagerModule::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        juce::dsp::ProcessSpec spec;
-        spec.sampleRate = sampleRate;
-        spec.maximumBlockSize = samplesPerBlock;
-        spec.numChannels = getTotalNumOutputChannels();
+        prepareState(floatState, sampleRate, samplesPerBlock);
+        prepareState(doubleState, sampleRate, samplesPerBlock);
+    }
 
-        crossoverLowMid.reset();
-        crossoverMidHigh.reset();
-        crossoverHigh.reset();
-        crossoverLowMid.prepare(spec);
-        crossoverMidHigh.prepare(spec);
-        crossoverHigh.prepare(spec);
-        
-        bufferLow.setSize(spec.numChannels, samplesPerBlock);
-        bufferLowMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHighMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHigh.setSize(spec.numChannels, samplesPerBlock);
-        
-        updateParameters();
+    template <typename SampleType>
+    void StereoImagerModule::prepareState(DspState<SampleType>& state,
+                                           double sampleRate,
+                                           int samplesPerBlock)
+    {
+        state.sampleRate = sampleRate;
+        state.maxBlockSize = juce::jmax(1, samplesPerBlock);
+        state.numChannels = juce::jmax(1, getTotalNumOutputChannels());
+
+        juce::dsp::ProcessSpec spec { sampleRate,
+                                      static_cast<juce::uint32>(state.maxBlockSize),
+                                      static_cast<juce::uint32>(state.numChannels) };
+        state.crossover.prepare(spec);
+        state.dryBuffer.setSize(state.numChannels, state.maxBlockSize);
+        for (auto& bandBuffer : state.bandBuffers)
+            bandBuffer.setSize(state.numChannels, state.maxBlockSize);
+
+        state.lowMidX.reset(sampleRate, crossoverSmoothingSeconds);
+        state.midHighX.reset(sampleRate, crossoverSmoothingSeconds);
+        state.highX.reset(sampleRate, crossoverSmoothingSeconds);
+        state.bypass.prepare(sampleRate);
+
+        for (auto& spatial : state.spatial)
+        {
+            spatial = {};
+            spatial.safeSideScale = static_cast<SampleType>(1);
+            spatial.energyCompensation = static_cast<SampleType>(1);
+            spatial.requestedWidth.reset(sampleRate, widthSmoothingSeconds);
+            spatial.requestedWidth.setCurrentAndTargetValue(static_cast<SampleType>(1));
+        }
+
+        updateTargets(state, true);
+        state.crossover.setCrossovers(state.lowMidX.getCurrentValue(),
+                                      state.midHighX.getCurrentValue(),
+                                      state.highX.getCurrentValue());
     }
 
     void StereoImagerModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
     {
-        if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
-            return;
-
-        updateParameters();
-        
-        const int numChannels = buffer.getNumChannels();
-        const int numSamples = buffer.getNumSamples();
-        if (numSamples == 0)
-            return;
-        
-        if (numChannels < 2) return; // Stereo only
-        
-        // Ensure buffers
-        if (bufferLow.getNumChannels() != numChannels || bufferLow.getNumSamples() < numSamples)
-        {
-            bufferLow.setSize(numChannels, numSamples, true, true, true);
-            bufferLowMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHighMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHigh.setSize(numChannels, numSamples, true, true, true);
-        }
-        
-        // Split Bands
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            auto* inData = buffer.getReadPointer(ch);
-            auto* lowData = bufferLow.getWritePointer(ch);
-            auto* lowMidData = bufferLowMid.getWritePointer(ch);
-            auto* highMidData = bufferHighMid.getWritePointer(ch);
-            auto* highData = bufferHigh.getWritePointer(ch);
-            
-            for (int i = 0; i < numSamples; ++i)
-            {
-                float input = inData[i];
-                float lowPath = 0.0f, highPath = 0.0f;
-                float low = 0.0f, lowMid = 0.0f;
-                float highMid = 0.0f, high = 0.0f;
-                
-                crossoverMidHigh.processSample(ch, input, lowPath, highPath);
-                crossoverLowMid.processSample(ch, lowPath, low, lowMid);
-                crossoverHigh.processSample(ch, highPath, highMid, high);
-                
-                lowData[i] = low;
-                lowMidData[i] = lowMid;
-                highMidData[i] = highMid;
-                highData[i] = high;
-            }
-        }
-        
-        // Process Width per band
-        processBand(bufferLow, apvts.getRawParameterValue("LowWidth")->load());
-        processBand(bufferLowMid, apvts.getRawParameterValue("LowMidWidth")->load());
-        processBand(bufferHighMid, apvts.getRawParameterValue("HighMidWidth")->load());
-        processBand(bufferHigh, apvts.getRawParameterValue("HighWidth")->load());
-        
-        // Sum back
-        buffer.clear();
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            buffer.addFrom(ch, 0, bufferLow, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferLowMid, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferHighMid, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferHigh, ch, 0, numSamples);
-
-            auto* out = buffer.getWritePointer(ch);
-            for (int i = 0; i < numSamples; ++i)
-            {
-                if (!std::isfinite(out[i]))
-                    out[i] = 0.0f;
-            }
-        }
+        processBlockInternal(buffer, floatState);
     }
-    
-    void StereoImagerModule::processBand(juce::AudioBuffer<float>& bandBuffer, float width)
+
+    void StereoImagerModule::processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer&)
     {
-        if (bandBuffer.getNumChannels() != 2) return;
-
-        width = juce::jlimit(0.0f, 2.0f, width);
-        float sideScale = (width <= 1.0f)
-                        ? width
-                        : (1.0f + ((width - 1.0f) * 2.0f));
-        
-        auto* left = bandBuffer.getWritePointer(0);
-        auto* right = bandBuffer.getWritePointer(1);
-        int numSamples = bandBuffer.getNumSamples();
-
-        double sumL2 = 0.0;
-        double sumR2 = 0.0;
-        double sumLR = 0.0;
-        double sumMid2 = 0.0;
-        double sumSide2 = 0.0;
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const float l = left[i];
-            const float r = right[i];
-            const float mid = 0.5f * (l + r);
-            const float side = 0.5f * (l - r);
-
-            sumL2 += (double) l * l;
-            sumR2 += (double) r * r;
-            sumLR += (double) l * r;
-            sumMid2 += (double) mid * mid;
-            sumSide2 += (double) side * side;
-        }
-
-        const double correlationDenominator = std::sqrt(sumL2 * sumR2);
-        const float bandCorrelation = (correlationDenominator > 1.0e-12)
-                                    ? juce::jlimit(-1.0f, 1.0f, (float) (sumLR / correlationDenominator))
-                                    : 1.0f;
-        const float sideRatio = (sumMid2 > 1.0e-12)
-                              ? std::sqrt((float) (sumSide2 / sumMid2))
-                              : 0.0f;
-
-        if (sideScale > 1.0f)
-        {
-            if (bandCorrelation < 0.15f || sideRatio > 0.80f)
-                sideScale = juce::jmin(sideScale, 1.10f);
-            else if (bandCorrelation < 0.35f || sideRatio > 0.60f)
-                sideScale = juce::jmin(sideScale, 1.25f);
-        }
-
-        float energyCompensation = 1.0f;
-        if (sideScale > 1.0f)
-        {
-            const double originalEnergy = sumMid2 + sumSide2;
-            const double widenedEnergy = sumMid2 + (sumSide2 * (double) sideScale * (double) sideScale);
-            if (originalEnergy > 1.0e-12 && widenedEnergy > 1.0e-12)
-                energyCompensation = std::sqrt((float) (originalEnergy / widenedEnergy));
-        }
-        
-        for (int i = 0; i < numSamples; ++i)
-        {
-            float l = left[i];
-            float r = right[i];
-            
-            float mid = (l + r) * 0.5f;
-            float side = (l - r) * 0.5f;
-            
-            // Keep mono collapse linear, but make widening more explicit above 1.0.
-            const float scaledMid = mid * energyCompensation;
-            const float scaledSide = side * sideScale * energyCompensation;
-            
-            left[i] = scaledMid + scaledSide;
-            right[i] = scaledMid - scaledSide;
-        }
+        processBlockInternal(buffer, doubleState);
     }
-    
-    void StereoImagerModule::updateParameters()
+
+    template <typename SampleType>
+    void StereoImagerModule::updateTargets(DspState<SampleType>& state, bool snap)
     {
-        const auto crossovers = sanitizeCrossovers((float) getSampleRate(),
+        const auto crossovers = sanitizeCrossovers(static_cast<float>(state.sampleRate),
                                                    apvts.getRawParameterValue("LowMidX")->load(),
                                                    apvts.getRawParameterValue("MidHighX")->load(),
                                                    apvts.getRawParameterValue("HighX")->load());
+        auto setValue = [snap] (auto& smoother, SampleType value)
+        {
+            if (snap)
+                smoother.setCurrentAndTargetValue(value);
+            else
+                smoother.setTargetValue(value);
+        };
 
-        crossoverLowMid.setCutoffFrequency(crossovers.lowMid);
-        crossoverMidHigh.setCutoffFrequency(crossovers.midHigh);
-        crossoverHigh.setCutoffFrequency(crossovers.high);
+        setValue(state.lowMidX, static_cast<SampleType>(crossovers.lowMid));
+        setValue(state.midHighX, static_cast<SampleType>(crossovers.midHigh));
+        setValue(state.highX, static_cast<SampleType>(crossovers.high));
+
+        const char* widthIds[] = { "LowWidth", "LowMidWidth", "HighMidWidth", "HighWidth" };
+        for (int band = 0; band < 4; ++band)
+            setValue(state.spatial[(size_t) band].requestedWidth,
+                     static_cast<SampleType>(juce::jlimit(0.0f, 2.0f,
+                         apvts.getRawParameterValue(widthIds[band])->load())));
+
+        state.bypass.setBypassed(apvts.getRawParameterValue("Bypass")->load() > 0.5f);
+    }
+
+    template <typename SampleType>
+    void StereoImagerModule::processBlockInternal(juce::AudioBuffer<SampleType>& buffer,
+                                                   DspState<SampleType>& state)
+    {
+        const int numChannels = buffer.getNumChannels();
+        const int numSamples = buffer.getNumSamples();
+        if (numChannels < 2 || numSamples == 0)
+            return;
+
+        updateTargets(state, false);
+        ensureBufferSize(state.dryBuffer, numChannels, numSamples);
+        for (auto& bandBuffer : state.bandBuffers)
+            ensureBufferSize(bandBuffer, numChannels, numSamples);
+
+        for (int channel = 0; channel < numChannels; ++channel)
+            state.dryBuffer.copyFrom(channel, 0, buffer, channel, 0, numSamples);
+
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            state.crossover.setCrossovers(state.lowMidX.getNextValue(),
+                                          state.midHighX.getNextValue(),
+                                          state.highX.getNextValue());
+            for (int channel = 0; channel < numChannels; ++channel)
+            {
+                std::array<SampleType, 4> split {};
+                state.crossover.processSample(channel, state.dryBuffer.getSample(channel, sample), split);
+                for (int band = 0; band < 4; ++band)
+                    state.bandBuffers[(size_t) band].setSample(channel, sample, split[(size_t) band]);
+            }
+        }
+
+        for (int band = 0; band < 4; ++band)
+            processBandToDelta(state.bandBuffers[(size_t) band], state.spatial[(size_t) band],
+                               band, state.sampleRate, numSamples);
+
+        std::array<SampleType*, 2> output {};
+        std::array<const SampleType*, 2> dry {};
+        std::array<std::array<const SampleType*, 4>, 2> delta {};
+        for (int channel = 0; channel < 2; ++channel)
+        {
+            output[(size_t) channel] = buffer.getWritePointer(channel);
+            dry[(size_t) channel] = state.dryBuffer.getReadPointer(channel);
+            for (int band = 0; band < 4; ++band)
+                delta[(size_t) channel][(size_t) band]
+                    = state.bandBuffers[(size_t) band].getReadPointer(channel);
+        }
+
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            const auto wet = state.bypass.getNextWetMix();
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                SampleType summedDelta = 0;
+                for (int band = 0; band < 4; ++band)
+                    summedDelta += delta[(size_t) channel][(size_t) band][sample];
+
+                const auto value = dry[(size_t) channel][sample] + wet * summedDelta;
+                output[(size_t) channel][sample]
+                    = std::isfinite(value) ? value : static_cast<SampleType>(0);
+            }
+        }
+    }
+
+    template <typename SampleType>
+    void StereoImagerModule::processBandToDelta(juce::AudioBuffer<SampleType>& bandBuffer,
+                                                 SpatialState<SampleType>& state,
+                                                 int bandIndex,
+                                                 double sampleRate,
+                                                 int numSamples)
+    {
+        auto* left = bandBuffer.getWritePointer(0);
+        auto* right = bandBuffer.getWritePointer(1);
+        const auto analysisCoeff = timeCoefficient<SampleType>(sampleRate, 0.30);
+        const auto safetyAttack = timeCoefficient<SampleType>(sampleRate, 0.045);
+        const auto safetyRelease = timeCoefficient<SampleType>(sampleRate, 0.32);
+        const auto energyCoeff = timeCoefficient<SampleType>(sampleRate, 0.30);
+
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            const auto l = left[sample];
+            const auto r = right[sample];
+            const auto mid = static_cast<SampleType>(0.5) * (l + r);
+            const auto side = static_cast<SampleType>(0.5) * (l - r);
+            const auto oneMinusAnalysis = static_cast<SampleType>(1) - analysisCoeff;
+
+            state.sumL2 = analysisCoeff * state.sumL2 + oneMinusAnalysis * l * l;
+            state.sumR2 = analysisCoeff * state.sumR2 + oneMinusAnalysis * r * r;
+            state.sumLR = analysisCoeff * state.sumLR + oneMinusAnalysis * l * r;
+            state.sumMid2 = analysisCoeff * state.sumMid2 + oneMinusAnalysis * mid * mid;
+            state.sumSide2 = analysisCoeff * state.sumSide2 + oneMinusAnalysis * side * side;
+
+            const auto denominator = std::sqrt(juce::jmax(state.sumL2 * state.sumR2,
+                                                          static_cast<SampleType>(1.0e-20)));
+            const auto correlation = juce::jlimit(static_cast<SampleType>(-1), static_cast<SampleType>(1),
+                                                  state.sumLR / denominator);
+            const auto sideRatio = std::sqrt(juce::jmax(state.sumSide2, static_cast<SampleType>(0))
+                                           / juce::jmax(state.sumMid2, static_cast<SampleType>(1.0e-20)));
+
+            const auto width = state.requestedWidth.getNextValue();
+            auto requestedSideScale = width <= static_cast<SampleType>(1)
+                                    ? width
+                                    : std::pow(static_cast<SampleType>(2), width - static_cast<SampleType>(1));
+
+            const auto correlationRisk = juce::jlimit(static_cast<SampleType>(0), static_cast<SampleType>(1),
+                                                       (static_cast<SampleType>(0.40) - correlation)
+                                                         / static_cast<SampleType>(0.55));
+            const auto sideRisk = juce::jlimit(static_cast<SampleType>(0), static_cast<SampleType>(1),
+                                                (sideRatio - static_cast<SampleType>(0.48))
+                                                  / static_cast<SampleType>(0.42));
+            const auto risk = juce::jmax(correlationRisk, sideRisk);
+            auto safeMaximum = static_cast<SampleType>(2) - risk;
+            if (bandIndex == 0)
+                safeMaximum = static_cast<SampleType>(1); // Never widen the sub/low band.
+
+            const auto targetSafeScale = juce::jmin(requestedSideScale, safeMaximum);
+            const auto safetyCoeff = targetSafeScale < state.safeSideScale ? safetyAttack : safetyRelease;
+            state.safeSideScale = safetyCoeff * state.safeSideScale
+                                + (static_cast<SampleType>(1) - safetyCoeff) * targetSafeScale;
+
+            SampleType targetCompensation = 1;
+            if (state.safeSideScale > static_cast<SampleType>(1))
+            {
+                const auto originalEnergy = state.sumMid2 + state.sumSide2;
+                const auto widenedEnergy = state.sumMid2
+                                         + state.sumSide2 * state.safeSideScale * state.safeSideScale;
+                targetCompensation = std::sqrt(juce::jmax(originalEnergy, static_cast<SampleType>(1.0e-20))
+                                             / juce::jmax(widenedEnergy, static_cast<SampleType>(1.0e-20)));
+            }
+            state.energyCompensation = energyCoeff * state.energyCompensation
+                                     + (static_cast<SampleType>(1) - energyCoeff) * targetCompensation;
+
+            const auto processedMid = mid * state.energyCompensation;
+            const auto processedSide = side * state.safeSideScale * state.energyCompensation;
+            left[sample] = (processedMid + processedSide) - l;
+            right[sample] = (processedMid - processedSide) - r;
+        }
     }
 
     juce::AudioProcessorEditor* StereoImagerModule::createEditor()
     {
         return new StereoImagerEditor(*this, apvts);
     }
-
 }

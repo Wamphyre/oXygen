@@ -38,27 +38,8 @@ detect_platform() {
     esac
 }
 
-validate_linux_dependencies() {
-    if [[ "${PLATFORM_NAME}" != "Linux" ]]; then
-        return
-    fi
-
-    require_command pkg-config
-
-    if ! pkg-config --exists gtk+-x11-3.0; then
-        echo "ERROR: Missing Linux dependency 'gtk+-x11-3.0'."
-        exit 1
-    fi
-
-    if ! pkg-config --exists webkit2gtk-4.1; then
-        echo "ERROR: Missing Linux dependency 'webkit2gtk-4.1'."
-        exit 1
-    fi
-}
-
 require_command cmake
 detect_platform
-validate_linux_dependencies
 
 GENERATOR="${CMAKE_GENERATOR:-${DEFAULT_GENERATOR}}"
 JOB_COUNT="${OXYGEN_BUILD_JOBS:-${JOB_COUNT}}"

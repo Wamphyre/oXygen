@@ -1,0 +1,6 @@
+/build/
+/releases/
+/cmake-build-*/
+/.cache/
+*.user
+*.swp

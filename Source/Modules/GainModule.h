@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "../DSP/SmoothedBypass.h"
 #include "../MasteringModule.h"
 
 namespace oxygen
@@ -24,29 +25,61 @@ namespace oxygen
         void prepareToPlay(double sampleRate, int samplesPerBlock) override
         {
             juce::ignoreUnused(samplesPerBlock);
-            smoothedGain.reset(sampleRate, 0.02);
-            smoothedGain.setCurrentAndTargetValue(*gainParam);
+            prepareState(floatState, sampleRate);
+            prepareState(doubleState, sampleRate);
         }
         void releaseResources() override {}
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (bypassParam->get())
-                return;
+            processBlockInternal(buffer, floatState);
+        }
 
-            smoothedGain.setTargetValue(*gainParam);
-
-            const auto startGain = smoothedGain.getCurrentValue();
-            const auto endGain = smoothedGain.skip(buffer.getNumSamples());
-
-            for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
-                buffer.applyGainRamp(channel, 0, buffer.getNumSamples(), startGain, endGain);
+        void processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer&) override
+        {
+            processBlockInternal(buffer, doubleState);
         }
 
     private:
+        template <typename SampleType>
+        struct DspState
+        {
+            juce::LinearSmoothedValue<SampleType> gain;
+            dsp::SmoothedBypass<SampleType> bypass;
+        };
+
+        template <typename SampleType>
+        void prepareState(DspState<SampleType>& state, double sampleRate)
+        {
+            state.gain.reset(sampleRate, 0.02);
+            state.gain.setCurrentAndTargetValue(static_cast<SampleType>(gainParam->get()));
+            state.bypass.prepare(sampleRate);
+            state.bypass.setBypassed(bypassParam->get());
+        }
+
+        template <typename SampleType>
+        void processBlockInternal(juce::AudioBuffer<SampleType>& buffer, DspState<SampleType>& state)
+        {
+            state.gain.setTargetValue(static_cast<SampleType>(gainParam->get()));
+            state.bypass.setBypassed(bypassParam->get());
+
+            const int numChannels = buffer.getNumChannels();
+            const int numSamples = buffer.getNumSamples();
+            for (int sample = 0; sample < numSamples; ++sample)
+            {
+                const auto gain = state.gain.getNextValue();
+                const auto wetMix = state.bypass.getNextWetMix();
+                const auto effectiveGain = static_cast<SampleType>(1)
+                                         + wetMix * (gain - static_cast<SampleType>(1));
+                for (int channel = 0; channel < numChannels; ++channel)
+                    buffer.getWritePointer(channel)[sample] *= effectiveGain;
+            }
+        }
+
         juce::AudioParameterFloat* gainParam;
         juce::AudioParameterBool* bypassParam;
-        juce::LinearSmoothedValue<float> smoothedGain;
+        DspState<float> floatState;
+        DspState<double> doubleState;
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GainModule)
     };
 

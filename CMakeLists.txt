@@ -5,10 +5,11 @@ if(APPLE)
     endif()
 endif()
 
-project(oXygen VERSION 1.0.4)
+project(oXygen VERSION 1.1.0)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(OXYGEN_ENABLE_NATIVE_OPTIMIZATIONS "Enable CPU-specific optimizations for local builds" OFF)
+option(OXYGEN_BUILD_TESTS "Build DSP regression tests" OFF)
 
 set(OXYGEN_PLATFORM "Unknown")
 
@@ -56,7 +57,7 @@ endif()
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo_supported OUTPUT ipo_error)
 if(ipo_supported)
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE")
@@ -66,7 +67,8 @@ else()
     FetchContent_Declare(
         juce
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG        master
+        GIT_TAG        8.0.9
+        GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(juce)
 endif()
@@ -136,12 +138,6 @@ target_sources(oXygen
         Source/AI/InferenceEngine.cpp
 )
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-x11-3.0)
-    pkg_check_modules(WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
-endif()
-
 # Link against JUCE modules
 target_link_libraries(oXygen
     PRIVATE
@@ -152,22 +148,38 @@ target_link_libraries(oXygen
         juce::juce_gui_basics
     PUBLIC
         juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(oXygen PRIVATE PkgConfig::GTK3 PkgConfig::WEBKIT2GTK)
-endif()
 
 # Fix for VST2/VST3 compatibility error on new plugins
 target_compile_definitions(oXygen
     PUBLIC
         JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
 )
 
 # Generate JuceHeader.h for classic JUCE project compatibility
 juce_generate_juce_header(oXygen)
+
+if(OXYGEN_BUILD_TESTS)
+    enable_testing()
+    juce_add_console_app(oXygenDSPTests PRODUCT_NAME "oXygen DSP Tests")
+    target_sources(oXygenDSPTests PRIVATE Tests/DspRegressionTests.cpp)
+    target_link_libraries(oXygenDSPTests
+        PRIVATE
+            oXygen
+            oXygenAssets
+            juce::juce_audio_utils
+            juce::juce_dsp
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_warning_flags
+    )
+    target_compile_definitions(oXygenDSPTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    juce_generate_juce_header(oXygenDSPTests)
+    add_test(NAME oXygenDSPRegression COMMAND oXygenDSPTests)
+endif()
 
 # Custom command to copy artifacts to releases folder after build
 add_custom_command(TARGET oXygen_VST3 POST_BUILD
@@ -175,5 +187,3 @@ add_custom_command(TARGET oXygen_VST3 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_FILE_DIR:oXygen_VST3>/../../" "${CMAKE_SOURCE_DIR}/releases/oXygen.vst3"
     COMMENT "Copying VST3 artifact to releases/oXygen.vst3"
 )
-
-

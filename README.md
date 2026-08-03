@@ -2,7 +2,7 @@
 
 **oXygen** is a free and open-source mastering plugin built with C++ and JUCE. The project is focused on a practical mastering workflow: corrective EQ, dynamic resonance control, multiband control, stereo shaping, final loudness, an automatic Master Assistant that listens to the incoming mix and writes settings into the modules, and a Reference Match workflow that learns from an external reference file and adapts the rack toward that target.
 
-![Version](https://img.shields.io/badge/version-1.0.4-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.0-brightgreen)
 ![Format](https://img.shields.io/badge/format-VST3-blue)
 ![Codebase](https://img.shields.io/badge/codebase-macOS%20%7C%20Windows%20%7C%20Linux-blue)
 ![Validation](https://img.shields.io/badge/validation-macOS%20active%20%7C%20Windows%20active%20%7C%20Linux%20active-green)
@@ -16,6 +16,7 @@
 ## Index
 
 - [Features](#features)
+- [What's New in 1.1.0](#whats-new-in-110)
 - [Documentation](#documentation)
 - [System Requirements](#system-requirements)
 - [macOS Requirements](#macos)
@@ -33,12 +34,12 @@
 ### Core Functionality
 - **Master Assistant**: Listens to up to 60 seconds of incoming audio, analyzes tonal balance, dynamics, stereo spread, loudness, and true peak behaviour, then proposes settings for the processing chain.
 - **Reference Match**: Loads an external `WAV` or `FLAC` reference, analyzes up to 60 seconds of that file plus up to 60 seconds of your incoming mix, then writes module settings that move the chain toward the reference profile, with strong priority on EQ matching.
-- **15-Band Graphic EQ**: Fixed-band mastering EQ from `30 Hz` to `20 kHz`, with smoothed gain changes and a more musical Q contour across the spectrum.
-- **Dynamic EQ**: A 4-band dynamic cut stage focused on low cleanup, body control, presence taming, and air smoothing. It can be driven manually or written automatically by both Master Assistant and Reference Match.
-- **4-Band Multiband Compressor**: Low, Low-Mid, High-Mid, and High bands with stereo-linked detection, hybrid peak/RMS behaviour, and softer knee handling for better glue.
-- **Stereo Imager**: Multiband width control with safeguards intended to keep the low end more mono-compatible and prevent obviously unstable widening.
+- **15-Band Graphic EQ**: Fixed-band mastering EQ from `30 Hz` to `20 kHz`, with allocation-free coefficient updates, interpolated gain changes, and a musical Q contour across the spectrum.
+- **Dynamic EQ**: A 4-band dynamic cut stage with sample-accurate, crest-adaptive detection for low cleanup, body control, presence taming, and air smoothing. It can be driven manually or written automatically by both Master Assistant and Reference Match.
+- **4-Band Multiband Compressor**: Low, Low-Mid, High-Mid, and High bands with phase-matched Linkwitz-Riley splitting, stereo-linked adaptive peak/RMS detection, soft knees, and program-dependent release behaviour.
+- **Stereo Imager**: Phase-matched multiband M/S width control with continuous correlation protection, low-end widening safeguards, and energy compensation.
 - **Gain Stage**: Dedicated trim stage for workflow and level management inside the chain.
-- **Maximizer**: Final loudness processor with hybrid true-peak limiting, internal oversampling, adaptive release, `Transparent` / `Loud` / `Safe` modes, latency-compensated bypass, and host latency reporting.
+- **Maximizer**: Final loudness processor with 4x reconstructed-peak detection, constant-time lookahead, program-dependent adaptive release, `Transparent` / `Loud` / `Safe` modes, latency-compensated bypass, and host latency reporting.
 - **Mode-Aware Automation**: `Master Assistant` and `Reference Match` now choose the maximizer mode automatically as part of their suggestion set.
 
 ### Audio Engine
@@ -47,7 +48,22 @@
 - **Reorder / Bypass / Collapse**: Each module can be moved, bypassed, or collapsed from the rack UI. The maximizer mode selector lives in the module header so the rack layout stays compact.
 - **Original vs Processed Analyzer**: The spectrum display overlays the incoming signal and the processed output so tonal changes can be checked visually.
 - **Mono / Stereo Compatibility**: The plugin supports mono and stereo bus layouts and routes the chain coherently through to the final output.
-- **Single and Double Precision Host Paths**: The plugin accepts both float and double precision processing from the host. DSP refinement is still ongoing module by module.
+- **Native Single and Double Precision DSP**: Every processing module now has independent float and double signal paths, with no hidden conversion through float in double-precision hosts.
+- **Realtime-Safe Smoothing**: Filter coefficients, crossovers, gain, width, limiter tuning, and bypass transitions are smoothed to reduce zipper noise and block-boundary changes.
+- **Deterministic Analysis**: Master Assistant and Reference Match use BS.1770-style K-weighted loudness, gated integration, stereo spectral energy, robust tonal profiles, and reconstructed true-peak analysis.
+
+## What's New in 1.1.0
+
+Version `1.1.0` is a major DSP-quality update that keeps the existing rack, parameter IDs, and user-facing modules intact.
+
+- Rebuilt the multiband crossover topology with phase-matched branches and dry-delta recombination for transparent neutral settings.
+- Made EQ, Dynamic EQ, Multiband Compressor, Stereo Imager, Gain, and Maximizer processing independent of normal host block-size changes.
+- Reworked the Maximizer lookahead and release engine for lower CPU cost, smoother gain movement, and safer reconstructed peaks.
+- Added click-free, latency-aligned bypass behaviour throughout the processing chain.
+- Added native double-precision processing to every DSP module.
+- Improved Master Assistant and Reference Match with K-weighted gated loudness, higher-resolution stereo spectral analysis, and robust median tonal profiles.
+- Added automated DSP regression tests for neutral reconstruction, block-size consistency, double precision, true-peak containment, and Assistant output.
+- Pinned JUCE to `8.0.9` and removed the unnecessary WebKit2GTK build dependency on Linux.
 
 ## Documentation
 
@@ -156,10 +172,8 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DOXYGEN_ENABLE_NATIVE_OPTIMIZATIONS=O
 - **GCC or Clang** with C++20 support
 - **CMake 3.22+**
 - **Git**
-- **pkg-config**
-- **GTK 3 development headers** (`gtk+-x11-3.0`)
-- **WebKit2GTK 4.1 development headers** (`webkit2gtk-4.1`)
 - **Ninja** or **Make**
+- The standard JUCE Linux/X11 development packages for your distribution
 
 #### Build Steps
 1. **Clone the repository**
@@ -186,7 +200,17 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DOXYGEN_ENABLE_NATIVE_OPTIMIZATIONS=O
    releases/oXygen.vst3
    ```
 
-> Note: on Linux, the build requires the `pkg-config` entries for `gtk+-x11-3.0` and `webkit2gtk-4.1` to be available before running CMake.
+> WebKit2GTK is not required: oXygen does not use JUCE's embedded web browser.
+
+#### DSP regression tests
+
+The optional test target checks neutral multiband reconstruction, host block-size independence, native double precision, reconstructed true-peak containment, and Assistant analysis:
+
+```bash
+cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug -DOXYGEN_BUILD_TESTS=ON
+cmake --build build-tests --target oXygenDSPTests
+ctest --test-dir build-tests --output-on-failure
+```
 
 ## Usage
 
