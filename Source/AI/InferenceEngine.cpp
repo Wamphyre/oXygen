@@ -402,6 +402,126 @@ namespace oxygen
             return value + ((target - value) * amount);
         }
 
+        void prepareNaturalReferenceFoundation(MasteringParameters& params)
+        {
+            // Reference matching must not stack a complete automatic master with
+            // a second complete master. Keep a little of the source correction as
+            // a foundation, then leave most of the available movement to the
+            // measured source/reference differences.
+            for (auto& gainDb : params.eqBandGains)
+                gainDb *= 0.38f;
+
+            for (int band = 0; band < dynamicEqBandCount; ++band)
+            {
+                params.dynamicEqRanges[(size_t) band] *= 0.30f;
+                params.dynamicEqThresholds[(size_t) band] = clampDynamicEqThreshold(
+                    params.dynamicEqThresholds[(size_t) band] + 1.5f);
+            }
+
+            params.lowThresh += 1.2f;
+            params.lowMidThresh += 1.2f;
+            params.highMidThresh += 1.0f;
+            params.highThresh += 0.8f;
+            params.lowRatio = pullTowards(params.lowRatio, 1.0f, 0.46f);
+            params.lowMidRatio = pullTowards(params.lowMidRatio, 1.0f, 0.48f);
+            params.highMidRatio = pullTowards(params.highMidRatio, 1.0f, 0.50f);
+            params.highRatio = pullTowards(params.highRatio, 1.0f, 0.52f);
+
+            params.lowWidth = pullTowards(params.lowWidth, 1.0f, 0.30f);
+            params.lowMidWidth = pullTowards(params.lowMidWidth, 1.0f, 0.35f);
+            params.highMidWidth = pullTowards(params.highMidWidth, 1.0f, 0.35f);
+            params.highWidth = pullTowards(params.highWidth, 1.0f, 0.35f);
+
+            params.maximizerThreshold *= 0.52f;
+            const float outputTrimDb = juce::Decibels::gainToDecibels(juce::jmax(params.outputGain, 1.0e-4f));
+            params.outputGain = juce::Decibels::decibelsToGain(juce::jmin(0.0f, outputTrimDb * 0.5f));
+        }
+
+        void applyNaturalMasteringGuardrails(MasteringParameters& params,
+                                             const AnalysisFeatures& features,
+                                             bool isReferenceMatch)
+        {
+            const float eqLimitDb = isReferenceMatch ? 4.2f : 2.8f;
+            params.eqBandGains = smoothEqCurve(params.eqBandGains);
+            for (auto& gainDb : params.eqBandGains)
+            {
+                gainDb = juce::jlimit(-eqLimitDb, eqLimitDb, gainDb);
+                if (std::abs(gainDb) < 0.025f)
+                    gainDb = 0.0f;
+            }
+
+            const std::array<float, dynamicEqBandCount> dynamicRangeLimits = isReferenceMatch
+                ? std::array<float, dynamicEqBandCount> { 3.4f, 3.8f, 4.0f, 3.2f }
+                : std::array<float, dynamicEqBandCount> { 2.6f, 3.0f, 3.2f, 2.6f };
+
+            for (int band = 0; band < dynamicEqBandCount; ++band)
+            {
+                auto& rangeDb = params.dynamicEqRanges[(size_t) band];
+                rangeDb = juce::jlimit(0.0f, dynamicRangeLimits[(size_t) band], rangeDb);
+
+                // The adaptive detector now follows programme peaks more closely.
+                // Keep its threshold above the long-term band energy so it catches
+                // resonances without continuously hollowing out the mix.
+                const float naturalThresholdDb = features.bandRmsDb[(size_t) band]
+                                               + 5.8f - (0.30f * rangeDb);
+                params.dynamicEqThresholds[(size_t) band] = clampDynamicEqThreshold(
+                    juce::jmax(params.dynamicEqThresholds[(size_t) band], naturalThresholdDb));
+            }
+
+            std::array<float*, 4> thresholds {
+                &params.lowThresh, &params.lowMidThresh, &params.highMidThresh, &params.highThresh
+            };
+            std::array<float*, 4> ratios {
+                &params.lowRatio, &params.lowMidRatio, &params.highMidRatio, &params.highRatio
+            };
+            const std::array<float, 4> thresholdHeadroomDb { 4.0f, 4.2f, 4.5f, 4.8f };
+            const std::array<float, 4> ratioLimits = isReferenceMatch
+                ? std::array<float, 4> { 1.65f, 1.58f, 1.48f, 1.38f }
+                : std::array<float, 4> { 1.46f, 1.40f, 1.34f, 1.28f };
+
+            for (int band = 0; band < 4; ++band)
+            {
+                *thresholds[(size_t) band] = juce::jlimit(-22.0f, -5.0f,
+                    juce::jmax(*thresholds[(size_t) band],
+                               features.bandRmsDb[(size_t) band] + thresholdHeadroomDb[(size_t) band]));
+                *ratios[(size_t) band] = juce::jlimit(1.0f, ratioLimits[(size_t) band],
+                    pullTowards(*ratios[(size_t) band], 1.0f, isReferenceMatch ? 0.10f : 0.16f));
+            }
+
+            params.lowAttack = juce::jlimit(28.0f, 50.0f, params.lowAttack);
+            params.lowMidAttack = juce::jlimit(18.0f, 40.0f, params.lowMidAttack);
+            params.highMidAttack = juce::jlimit(7.0f, 20.0f, params.highMidAttack);
+            params.highAttack = juce::jlimit(4.0f, 12.0f, params.highAttack);
+            params.lowRelease = juce::jlimit(155.0f, 240.0f, params.lowRelease);
+            params.lowMidRelease = juce::jlimit(130.0f, 220.0f, params.lowMidRelease);
+            params.highMidRelease = juce::jlimit(105.0f, 180.0f, params.highMidRelease);
+            params.highRelease = juce::jlimit(90.0f, 160.0f, params.highRelease);
+
+            params.lowWidth = juce::jlimit(isReferenceMatch ? 0.50f : 0.55f,
+                                           isReferenceMatch ? 0.95f : 0.92f,
+                                           params.lowWidth);
+            params.lowMidWidth = juce::jlimit(isReferenceMatch ? 0.88f : 0.90f,
+                                              isReferenceMatch ? 1.12f : 1.08f,
+                                              params.lowMidWidth);
+            params.highMidWidth = juce::jlimit(isReferenceMatch ? 0.94f : 0.96f,
+                                               isReferenceMatch ? 1.20f : 1.16f,
+                                               params.highMidWidth);
+            params.highWidth = juce::jlimit(isReferenceMatch ? 0.98f : 1.0f,
+                                            isReferenceMatch ? 1.28f : 1.24f,
+                                            params.highWidth);
+
+            const float maxDriveDb = isReferenceMatch ? 6.0f : 5.2f;
+            params.maximizerThreshold = juce::jlimit(-maxDriveDb, -0.4f, params.maximizerThreshold);
+            params.maximizerCeiling = juce::jlimit(-1.2f, isReferenceMatch ? -0.45f : -0.55f,
+                                                   params.maximizerCeiling);
+            params.maximizerRelease = juce::jlimit(isReferenceMatch ? 105.0f : 115.0f,
+                                                   190.0f,
+                                                   params.maximizerRelease);
+
+            const float outputTrimDb = juce::Decibels::gainToDecibels(juce::jmax(params.outputGain, 1.0e-4f));
+            params.outputGain = juce::Decibels::decibelsToGain(juce::jlimit(-4.0f, 0.0f, outputTrimDb));
+        }
+
         int mapEqBandToMacroBand(int band)
         {
             if (band <= 3)
@@ -1205,16 +1325,17 @@ namespace oxygen
             if (hotProgram || overCompressedProgram)
                 return ArtisticDirection::Transparent;
 
-            if (genre == AssistantGenre::BlackMetal
-                || genre == AssistantGenre::BlackMetalRaw
-                || genre == AssistantGenre::BlackMetalExtreme
-                || genre == AssistantGenre::DeathMetal
-                || genre == AssistantGenre::TechDeath
-                || genre == AssistantGenre::Melodeath
-                || genre == AssistantGenre::BrutalDeathMetal
-                || genre == AssistantGenre::TrapDrill
-                || genre == AssistantGenre::Cinematic)
-                return ArtisticDirection::Aggressive;
+            const bool highEnergyGenre = genre == AssistantGenre::BlackMetal
+                                      || genre == AssistantGenre::BlackMetalRaw
+                                      || genre == AssistantGenre::BlackMetalExtreme
+                                      || genre == AssistantGenre::DeathMetal
+                                      || genre == AssistantGenre::TechDeath
+                                      || genre == AssistantGenre::Melodeath
+                                      || genre == AssistantGenre::BrutalDeathMetal
+                                      || genre == AssistantGenre::TrapDrill
+                                      || genre == AssistantGenre::Cinematic;
+            if (highEnergyGenre)
+                return dynamicProgram ? ArtisticDirection::Punchy : ArtisticDirection::Balanced;
 
             if (tooBright && genre != AssistantGenre::Electronic && genre != AssistantGenre::ElectronicClub)
                 return ArtisticDirection::Warm;
@@ -1233,7 +1354,7 @@ namespace oxygen
                 return ArtisticDirection::Punchy;
 
             if (darkProgram && features.gatedRmsDb < -13.0f)
-                return ArtisticDirection::Aggressive;
+                return ArtisticDirection::Balanced;
 
             return ArtisticDirection::Balanced;
         }
@@ -1437,7 +1558,15 @@ namespace oxygen
             if (problemPotential > 0.55f)
                 loudScore -= (problemPotential - 0.55f) * 0.45f;
 
-            return pickMaximizerMode(transparentScore, loudScore, safeScore);
+            const int selectedMode = pickMaximizerMode(transparentScore, loudScore, safeScore);
+            const bool loudModeHasClearBenefit = context.direction == ArtisticDirection::Aggressive
+                                               && loudnessGapDb > 2.5f
+                                               && features.crestDb < 9.8f
+                                               && !hotProgram
+                                               && !overCompressedProgram;
+            return (selectedMode == loudMaximizerMode && !loudModeHasClearBenefit)
+                 ? transparentMaximizerMode
+                 : selectedMode;
         }
 
         int chooseReferenceMaximizerMode(const AnalysisFeatures& sourceFeatures,
@@ -1482,7 +1611,15 @@ namespace oxygen
             if (referenceMatch.overallConfidence < 0.18f)
                 safeScore += 0.18f;
 
-            return pickMaximizerMode(transparentScore, loudScore, safeScore);
+            const int selectedMode = pickMaximizerMode(transparentScore, loudScore, safeScore);
+            const bool loudModeHasClearBenefit = referenceMatch.overallConfidence > 0.62f
+                                               && referenceProgramLoudnessDb > -9.2f
+                                               && loudnessGapDb > 2.0f
+                                               && saturationRisk < 0.35f
+                                               && referenceFeatures.crestDb < 9.5f;
+            return (selectedMode == loudMaximizerMode && !loudModeHasClearBenefit)
+                 ? transparentMaximizerMode
+                 : selectedMode;
         }
 
         float computeLoudnessProxyDb(const AnalysisFeatures& features)
@@ -1650,7 +1787,12 @@ namespace oxygen
         const auto genreTuning = getGenreTuning(effectiveContext.genre);
         const auto directionTuning = getDirectionTuning(effectiveContext.direction);
         const float loudnessProxyDb = computeLoudnessProxyDb(features);
-        const float targetProgramLoudnessDb = genreTuning.targetLoudnessDb + directionTuning.loudnessBiasDb;
+        const float requestedTargetLoudnessDb = genreTuning.targetLoudnessDb + directionTuning.loudnessBiasDb;
+        const float naturalLoudnessCeilingDb = effectiveContext.direction == ArtisticDirection::Aggressive ? -9.0f
+                                                : effectiveContext.direction == ArtisticDirection::Punchy ? -9.4f
+                                                                                                           : -9.8f;
+        const float targetProgramLoudnessDb = juce::jmin(requestedTargetLoudnessDb,
+                                                         naturalLoudnessCeilingDb);
         const auto maxBandRange = [] (const auto& values, int startBand, int endBand)
         {
             float value = 0.0f;
@@ -1723,17 +1865,17 @@ namespace oxygen
         const float problemPotential = juce::jlimit(0.0f, 1.0f, problemSeverity / 4.5f);
         const float enhancementPotential = juce::jlimit(0.0f, 1.0f, enhancementSeverity / 4.5f);
 
-        float impactStrength = 0.92f
-                             + (0.28f * problemPotential)
-                             + (0.24f * enhancementPotential)
-                             + (0.34f * loudnessGapPotential)
-                             + (0.22f * headroomPotential)
-                             + (0.12f * dynamicPotential);
+        float impactStrength = 0.58f
+                             + (0.22f * problemPotential)
+                             + (0.18f * enhancementPotential)
+                             + (0.20f * loudnessGapPotential)
+                             + (0.12f * headroomPotential)
+                             + (0.08f * dynamicPotential);
         if (hotProgram)
             impactStrength *= 0.86f;
         if (overCompressedProgram)
             impactStrength *= 0.84f;
-        impactStrength = juce::jlimit(0.82f, 1.75f, impactStrength);
+        impactStrength = juce::jlimit(0.45f, 1.22f, impactStrength);
 
         const float lowTrim = juce::jlimit(0.0f, 2.0f, (0.35f * lowOverhang) + (0.30f * mudEvidence));
         if (lowTrim > 0.0f)
@@ -1876,25 +2018,29 @@ namespace oxygen
                                                                   (0.12f * topOverhang)
                                                                 + (0.14f * airOpportunity)));
 
-        params.lowThresh = -13.2f - (4.2f * lowControl);
-        params.lowRatio = 1.18f + (0.46f * lowControl);
-        params.lowAttack = 34.0f - (11.0f * lowControl);
-        params.lowRelease = 186.0f - (26.0f * lowControl);
+        params.lowThresh = juce::jlimit(-18.0f, -6.0f,
+                                        features.bandRmsDb[0] + 5.2f - (2.0f * lowControl));
+        params.lowRatio = 1.08f + (0.28f * lowControl);
+        params.lowAttack = 38.0f - (8.0f * lowControl);
+        params.lowRelease = 196.0f - (22.0f * lowControl);
 
-        params.lowMidThresh = -12.8f - (4.0f * lowMidControl);
-        params.lowMidRatio = 1.18f + (0.42f * lowMidControl);
-        params.lowMidAttack = 24.0f - (7.0f * lowMidControl);
-        params.lowMidRelease = 152.0f - (18.0f * lowMidControl);
+        params.lowMidThresh = juce::jlimit(-18.0f, -6.0f,
+                                           features.bandRmsDb[1] + 5.3f - (1.9f * lowMidControl));
+        params.lowMidRatio = 1.08f + (0.25f * lowMidControl);
+        params.lowMidAttack = 27.0f - (6.0f * lowMidControl);
+        params.lowMidRelease = 166.0f - (16.0f * lowMidControl);
 
-        params.highMidThresh = -12.2f - (3.7f * highMidControl);
-        params.highMidRatio = 1.14f + (0.34f * highMidControl);
-        params.highMidAttack = 10.5f - (3.5f * highMidControl);
-        params.highMidRelease = 122.0f - (16.0f * highMidControl);
+        params.highMidThresh = juce::jlimit(-18.0f, -6.0f,
+                                            features.bandRmsDb[2] + 5.5f - (1.8f * highMidControl));
+        params.highMidRatio = 1.06f + (0.21f * highMidControl);
+        params.highMidAttack = 12.0f - (2.8f * highMidControl);
+        params.highMidRelease = 134.0f - (14.0f * highMidControl);
 
-        params.highThresh = -11.3f - (3.3f * highControl);
-        params.highRatio = 1.10f + (0.28f * highControl);
-        params.highAttack = 6.0f - (1.8f * highControl);
-        params.highRelease = 102.0f - (11.0f * highControl);
+        params.highThresh = juce::jlimit(-18.0f, -6.0f,
+                                         features.bandRmsDb[3] + 5.8f - (1.6f * highControl));
+        params.highRatio = 1.04f + (0.17f * highControl);
+        params.highAttack = 7.0f - (1.5f * highControl);
+        params.highRelease = 112.0f - (10.0f * highControl);
 
         float glueControl = juce::jlimit(0.0f, 1.35f,
                                          (positiveEvidence(features.crestDb, 8.6f + genreTuning.transientTolerance) / 4.8f)
@@ -1908,20 +2054,15 @@ namespace oxygen
 
         if (needsGlueControl || glueControl > 0.15f)
         {
-            params.lowThresh -= 1.3f * glueControl;
-            params.lowMidThresh -= 1.1f * glueControl;
-            params.highMidThresh -= 0.95f * glueControl;
-            params.highThresh -= 0.80f * glueControl;
+            params.lowThresh -= 0.55f * glueControl;
+            params.lowMidThresh -= 0.48f * glueControl;
+            params.highMidThresh -= 0.40f * glueControl;
+            params.highThresh -= 0.32f * glueControl;
 
-            params.lowRatio += 0.14f + (0.22f * glueControl);
-            params.lowMidRatio += 0.12f + (0.20f * glueControl);
-            params.highMidRatio += 0.10f + (0.16f * glueControl);
-            params.highRatio += 0.06f + (0.12f * glueControl);
-
-            params.lowRelease -= 12.0f * glueControl;
-            params.lowMidRelease -= 10.0f * glueControl;
-            params.highMidRelease -= 8.0f * glueControl;
-            params.highRelease -= 6.0f * glueControl;
+            params.lowRatio += 0.05f + (0.09f * glueControl);
+            params.lowMidRatio += 0.04f + (0.08f * glueControl);
+            params.highMidRatio += 0.03f + (0.07f * glueControl);
+            params.highRatio += 0.02f + (0.05f * glueControl);
         }
 
         const float recoveryAmount = juce::jlimit(0.0f, 1.0f,
@@ -1945,20 +2086,25 @@ namespace oxygen
             params.highAttack = juce::jmin(10.0f, params.highAttack + (2.0f * recoveryAmount));
         }
 
-        const float compressorImpact = juce::jlimit(0.0f, 1.9f, impactStrength + (0.18f * glueControl));
-        params.lowThresh -= 1.35f * compressorImpact;
-        params.lowMidThresh -= 1.15f * compressorImpact;
-        params.highMidThresh -= 0.95f * compressorImpact;
-        params.highThresh -= 0.80f * compressorImpact;
+        const float compressorImpact = juce::jlimit(0.0f, 0.82f,
+                                                    (0.30f * problemPotential)
+                                                  + (0.28f * glueControl)
+                                                  + (0.12f * dynamicPotential));
+        params.lowThresh -= 0.55f * compressorImpact;
+        params.lowMidThresh -= 0.48f * compressorImpact;
+        params.highMidThresh -= 0.40f * compressorImpact;
+        params.highThresh -= 0.32f * compressorImpact;
 
-        params.lowRatio += 0.22f * compressorImpact;
-        params.lowMidRatio += 0.20f * compressorImpact;
-        params.highMidRatio += 0.16f * compressorImpact;
-        params.highRatio += 0.12f * compressorImpact;
+        params.lowRatio += 0.08f * compressorImpact;
+        params.lowMidRatio += 0.07f * compressorImpact;
+        params.highMidRatio += 0.06f * compressorImpact;
+        params.highRatio += 0.04f * compressorImpact;
 
         const float widthBias = (genreTuning.widthBias + directionTuning.widthBias) * (hotProgram ? 0.45f : 1.0f);
 
-        params.lowWidth = juce::jlimit(0.0f, 0.22f, 0.14f - (features.bandSideRatio[0] * 0.16f));
+        params.lowWidth = (features.bandCorrelation[0] < 0.35f || features.bandSideRatio[0] > 0.52f)
+                        ? 0.62f
+                        : juce::jlimit(0.68f, 0.88f, 0.82f - (features.bandSideRatio[0] * 0.24f));
         params.lowMidWidth = (features.bandCorrelation[1] > 0.90f && features.bandSideRatio[1] < 0.12f) ? 1.02f
                           : (features.bandCorrelation[1] < 0.45f || features.bandSideRatio[1] > 0.45f) ? 0.97f
                           : 0.99f;
@@ -2039,7 +2185,7 @@ namespace oxygen
                 gainDb = 0.0f;
         }
 
-        const float dynamicEqScale = juce::jlimit(0.72f, 1.48f,
+        const float dynamicEqScale = juce::jlimit(0.48f, 0.96f,
                                                   impactStrength
                                                     * (hotProgram ? 0.94f : 1.0f)
                                                     * (overCompressedProgram ? 0.88f : 1.0f)
@@ -2049,17 +2195,17 @@ namespace oxygen
         const float presenceResonancePersistence = maxBandRange(features.eqExcessPersistence, 9, 10);
         const float airResonancePersistence = maxBandRange(features.eqExcessPersistence, 11, 13);
 
-        const float lowDynamicRange = juce::jlimit(0.0f, 7.4f,
-            ((0.55f * lowOverhang) + (0.42f * mudEvidence) + (2.35f * lowResonancePersistence) - (0.18f * lowPunchOpportunity))
+        const float lowDynamicRange = juce::jlimit(0.0f, 2.6f,
+            ((0.34f * lowOverhang) + (0.30f * mudEvidence) + (1.35f * lowResonancePersistence) - (0.18f * lowPunchOpportunity))
                 * dynamicEqScale);
-        const float bodyDynamicRange = juce::jlimit(0.0f, 6.8f,
-            ((0.88f * mudEvidence) + (2.75f * bodyResonancePersistence) + (0.18f * lowOverhang))
+        const float bodyDynamicRange = juce::jlimit(0.0f, 3.0f,
+            ((0.54f * mudEvidence) + (1.55f * bodyResonancePersistence) + (0.12f * lowOverhang))
                 * dynamicEqScale);
-        const float presenceDynamicRange = juce::jlimit(0.0f, 8.0f,
-            ((0.82f * harshEvidence) + (3.05f * presenceResonancePersistence) + (0.22f * topOverhang))
+        const float presenceDynamicRange = juce::jlimit(0.0f, 3.2f,
+            ((0.52f * harshEvidence) + (1.70f * presenceResonancePersistence) + (0.14f * topOverhang))
                 * dynamicEqScale);
-        const float airDynamicRange = juce::jlimit(0.0f, 6.2f,
-            ((0.52f * harshEvidence) + (0.42f * topOverhang) + (2.45f * airResonancePersistence) - (0.15f * airOpportunity))
+        const float airDynamicRange = juce::jlimit(0.0f, 2.6f,
+            ((0.34f * harshEvidence) + (0.28f * topOverhang) + (1.40f * airResonancePersistence) - (0.15f * airOpportunity))
                 * dynamicEqScale);
 
         setDynamicEqBand(params, 0,
@@ -2129,9 +2275,9 @@ namespace oxygen
             || effectiveContext.genre == AssistantGenre::Cinematic)
             desiredDriveDb = juce::jmin(desiredDriveDb, 2.0f);
 
-        desiredDriveDb = juce::jlimit(0.6f, 10.8f, desiredDriveDb);
+        desiredDriveDb = juce::jlimit(0.4f, 5.2f, desiredDriveDb);
 
-        const float peakLimitedDriveDb = juce::jlimit(1.0f, 10.8f,
+        const float peakLimitedDriveDb = juce::jlimit(0.8f, 5.2f,
                                                       (-features.truePeakDb + std::abs(genreTuning.ceilingDb) - 0.35f)
                                                     + 4.9f
                                                     + proactiveTrimDb);
@@ -2140,7 +2286,7 @@ namespace oxygen
         if (hotProgram || overCompressedProgram)
             params.maximizerCeiling = juce::jmin(params.maximizerCeiling, genreTuning.ceilingDb - 0.10f);
 
-        params.lowWidth = juce::jlimit(0.0f, 0.22f, params.lowWidth);
+        params.lowWidth = juce::jlimit(0.55f, 0.92f, params.lowWidth);
         params.lowMidWidth = juce::jlimit(0.85f, 1.42f, params.lowMidWidth);
         params.highMidWidth = juce::jlimit(0.95f, 1.58f, params.highMidWidth);
         params.highWidth = juce::jlimit(1.0f, 1.68f, params.highWidth);
@@ -2157,6 +2303,7 @@ namespace oxygen
         params.highMidRelease = juce::jlimit(60.0f, 180.0f, params.highMidRelease);
         params.highRelease = juce::jlimit(50.0f, 160.0f, params.highRelease);
         params.maximizerRelease = juce::jlimit(60.0f, 180.0f, params.maximizerRelease);
+        applyNaturalMasteringGuardrails(params, features, false);
         params.maximizerMode = chooseAssistantMaximizerMode(features,
                                                             effectiveContext,
                                                             targetProgramLoudnessDb,
@@ -2185,9 +2332,10 @@ namespace oxygen
             return params;
 
         params.usedAnalysis = true;
+        prepareNaturalReferenceFoundation(params);
         const auto referenceMatch = evaluateReferenceMatch(sourceFeatures, referenceFeatures);
-        const float assertiveBlend = juce::jlimit(0.98f, 1.36f,
-                                                  1.02f + (referenceMatch.overallConfidence * 0.34f));
+        const float assertiveBlend = juce::jlimit(0.55f, 0.86f,
+                                                  0.55f + (referenceMatch.overallConfidence * 0.31f));
         const float sourceProgramLoudnessDb = getProgramLoudnessDb(sourceFeatures);
         const float referenceProgramLoudnessDb = getProgramLoudnessDb(referenceFeatures);
         juce::Logger::writeToLog("Reference match confidence: overall="
@@ -2220,19 +2368,19 @@ namespace oxygen
             const float edgeScale = (band == 0 || band == eqBandCount - 1) ? 0.55f
                                   : (band == 1 || band == eqBandCount - 2) ? 0.72f
                                   : 1.0f;
-            const float tonalShiftDb = juce::jlimit(-7.2f, 7.2f,
-                                                    referenceDeltaDb[(size_t) band] * 1.02f * edgeScale
+            const float tonalShiftDb = juce::jlimit(-3.8f, 3.8f,
+                                                    referenceDeltaDb[(size_t) band] * 0.82f * edgeScale
                                                         * referenceMatch.toneWeight * assertiveBlend);
-            const float localShapeShiftDb = juce::jlimit(-2.8f, 2.8f,
+            const float localShapeShiftDb = juce::jlimit(-1.6f, 1.6f,
                 (referenceFeatures.eqDeviationDb[(size_t) band] - sourceFeatures.eqDeviationDb[(size_t) band])
-                    * 0.38f * edgeScale * referenceMatch.toneWeight * assertiveBlend);
+                    * 0.28f * edgeScale * referenceMatch.toneWeight * assertiveBlend);
             const float transientGap = referenceFeatures.bandTransientMotionDb[(size_t) macroBand]
                                      - sourceFeatures.bandTransientMotionDb[(size_t) macroBand];
             const float transientScale = (macroBand == 0) ? 0.14f
                                        : (macroBand == 1) ? 0.22f
                                        : (macroBand == 2) ? 0.44f
                                                           : 0.36f;
-            const float transientShapeShiftDb = juce::jlimit(-1.35f, 1.35f,
+            const float transientShapeShiftDb = juce::jlimit(-0.75f, 0.75f,
                 transientGap * transientScale * edgeScale * referenceMatch.transientWeight
                     * juce::jlimit(0.82f, 1.24f, assertiveBlend));
 
@@ -2240,14 +2388,14 @@ namespace oxygen
             const float excessGap = sourceFeatures.eqExcessPersistence[(size_t) band]
                                   - referenceFeatures.eqExcessPersistence[(size_t) band];
             if (excessGap > 0.08f)
-                persistenceShiftDb -= juce::jlimit(0.0f, 2.05f,
-                                                   excessGap * 2.75f * referenceMatch.toneWeight * assertiveBlend);
+                persistenceShiftDb -= juce::jlimit(0.0f, 1.15f,
+                                                   excessGap * 1.65f * referenceMatch.toneWeight * assertiveBlend);
 
             const float deficitGap = sourceFeatures.eqDeficitPersistence[(size_t) band]
                                    - referenceFeatures.eqDeficitPersistence[(size_t) band];
             if (deficitGap > 0.08f)
-                persistenceShiftDb += juce::jlimit(0.0f, 1.85f,
-                                                   deficitGap * 2.45f * referenceMatch.toneWeight * assertiveBlend);
+                persistenceShiftDb += juce::jlimit(0.0f, 1.05f,
+                                                   deficitGap * 1.45f * referenceMatch.toneWeight * assertiveBlend);
 
             params.eqBandGains[(size_t) band] = clampEqGain(params.eqBandGains[(size_t) band]
                                                           + tonalShiftDb
@@ -2298,9 +2446,9 @@ namespace oxygen
             const float transientDelta = juce::jlimit(-2.0f, 2.0f,
                                                       referenceFeatures.bandTransientMotionDb[(size_t) macroBand]
                                                         - sourceFeatures.bandTransientMotionDb[(size_t) macroBand]);
-            const float rangeDb = juce::jlimit(0.0f, 9.6f,
+            const float rangeDb = juce::jlimit(0.0f, 4.0f,
                 params.dynamicEqRanges[(size_t) band]
-                    + (problemDelta * 2.8f * referenceMatch.toneWeight * assertiveBlend)
+                    + (problemDelta * 1.45f * referenceMatch.toneWeight * assertiveBlend)
                     - (juce::jmax(0.0f, transientDelta) * 0.18f * referenceMatch.transientWeight));
             const float targetBandRmsDb = pullTowards(sourceFeatures.bandRmsDb[(size_t) macroBand],
                                                       referenceFeatures.bandRmsDb[(size_t) macroBand],
@@ -2316,8 +2464,8 @@ namespace oxygen
         }
 
         const float safeReferenceCrest = juce::jmax(referenceFeatures.crestDb, 5.8f);
-        const float compressionGuard = juce::jlimit(0.52f, 1.28f,
-                                                    juce::jlimit(0.66f, 1.08f, (safeReferenceCrest - 4.5f) / 3.6f)
+        const float compressionGuard = juce::jlimit(0.38f, 0.92f,
+                                                    juce::jlimit(0.52f, 0.92f, (safeReferenceCrest - 4.5f) / 3.6f)
                                                         * referenceMatch.glueWeight * assertiveBlend);
 
         auto matchBandCompression = [&compressionGuard, &referenceMatch, assertiveBlend] (float sourceBandCrest,
@@ -2344,10 +2492,10 @@ namespace oxygen
 
             if (densityNeed > 0.0f)
             {
-                thresh -= juce::jlimit(0.0f, 6.2f, densityNeed * 1.85f);
-                ratio += juce::jlimit(0.0f, 1.70f, densityNeed * 0.30f);
-                attack = juce::jlimit(minAttack, maxAttack, attack - (densityNeed * 3.6f));
-                release = juce::jlimit(minRelease, maxRelease, release - (densityNeed * 10.5f));
+                thresh -= juce::jlimit(0.0f, 3.0f, densityNeed * 1.15f);
+                ratio += juce::jlimit(0.0f, 0.65f, densityNeed * 0.18f);
+                attack = juce::jlimit(minAttack, maxAttack, attack - (densityNeed * 2.0f));
+                release = juce::jlimit(minRelease, maxRelease, release - (densityNeed * 5.5f));
             }
             else
             {
@@ -2408,7 +2556,7 @@ namespace oxygen
                                              float maxWidth,
                                              float scale)
         {
-            const float widthShift = juce::jlimit(-0.36f, 0.36f,
+            const float widthShift = juce::jlimit(-0.22f, 0.22f,
                                                   (referenceSideRatio - sourceSideRatio) * scale * referenceMatch.widthWeight);
             return juce::jlimit(minWidth, maxWidth, currentWidth + widthShift);
         };
@@ -2416,7 +2564,7 @@ namespace oxygen
         params.lowWidth = matchWidth(params.lowWidth,
                                      sourceFeatures.bandSideRatio[0],
                                      referenceFeatures.bandSideRatio[0],
-                                     0.0f, 0.22f, 0.30f);
+                                     0.50f, 0.95f, 0.22f);
         params.lowMidWidth = matchWidth(params.lowMidWidth,
                                         sourceFeatures.bandSideRatio[1],
                                         referenceFeatures.bandSideRatio[1],
@@ -2430,10 +2578,10 @@ namespace oxygen
                                       referenceFeatures.bandSideRatio[3],
                                       1.0f, 1.68f, 0.68f);
 
-        const float protectedLowWidthMax = juce::jlimit(0.05f, 0.22f,
-                                                        0.06f
-                                                          + (sourceFeatures.bandSideRatio[0] * 0.10f)
-                                                          + (0.06f * referenceMatch.lowEndSafety));
+        const float protectedLowWidthMax = juce::jlimit(0.58f, 0.92f,
+                                                        0.68f
+                                                          + (sourceFeatures.bandSideRatio[0] * 0.16f)
+                                                          + (0.08f * referenceMatch.lowEndSafety));
         params.lowWidth = juce::jmin(params.lowWidth, protectedLowWidthMax);
 
         if (referenceMatch.lowEndSafety < 0.28f)
@@ -2445,9 +2593,9 @@ namespace oxygen
             params.highWidth = juce::jmin(params.highWidth, 1.18f);
         }
 
-        const float safeReferenceProgramLoudnessDb = juce::jlimit(-16.0f, -6.8f,
+        const float safeReferenceProgramLoudnessDb = juce::jlimit(-16.0f, -8.8f,
                                                                   referenceProgramLoudnessDb);
-        const float loudnessDeltaDb = juce::jlimit(-4.5f, 8.2f,
+        const float loudnessDeltaDb = juce::jlimit(-3.5f, 5.2f,
                                                    (safeReferenceProgramLoudnessDb - sourceProgramLoudnessDb)
                                                      * referenceMatch.loudnessWeight * assertiveBlend);
         const float referenceTruePeakTargetDb = (referenceFeatures.truePeakDb > -0.25f)
@@ -2455,8 +2603,8 @@ namespace oxygen
                                               : juce::jlimit(-1.1f, -0.25f,
                                                              referenceFeatures.truePeakDb - 0.10f);
 
-        params.maximizerThreshold = juce::jlimit(-12.8f, -0.6f,
-                                                 params.maximizerThreshold - (loudnessDeltaDb * 0.98f));
+        params.maximizerThreshold = juce::jlimit(-6.0f, -0.4f,
+                                                 params.maximizerThreshold - (loudnessDeltaDb * 0.78f));
         params.maximizerCeiling = juce::jlimit(-1.1f, -0.25f,
                                                pullTowards(params.maximizerCeiling,
                                                            referenceTruePeakTargetDb,
@@ -2487,7 +2635,7 @@ namespace oxygen
         }
 
         float outputTrimDb = juce::Decibels::gainToDecibels(juce::jmax(params.outputGain, 1.0e-4f));
-        outputTrimDb = juce::jlimit(-4.0f, 2.4f, outputTrimDb + (loudnessDeltaDb * 0.24f));
+        outputTrimDb = juce::jlimit(-4.0f, 0.0f, outputTrimDb + (loudnessDeltaDb * 0.06f));
         params.outputGain = juce::Decibels::decibelsToGain(outputTrimDb);
 
         if (referenceMatch.overallConfidence < 0.22f)
@@ -2507,21 +2655,22 @@ namespace oxygen
         if (saturationRisk > 0.0f)
             softenReferenceParametersForSafety(params, saturationRisk);
 
-        params.lowRatio = juce::jlimit(1.0f, 6.4f, params.lowRatio);
-        params.lowMidRatio = juce::jlimit(1.0f, 6.0f, params.lowMidRatio);
-        params.highMidRatio = juce::jlimit(1.0f, 5.2f, params.highMidRatio);
-        params.highRatio = juce::jlimit(1.0f, 4.6f, params.highRatio);
+        applyNaturalMasteringGuardrails(params, sourceFeatures, true);
+        params.lowRatio = juce::jlimit(1.0f, 1.65f, params.lowRatio);
+        params.lowMidRatio = juce::jlimit(1.0f, 1.58f, params.lowMidRatio);
+        params.highMidRatio = juce::jlimit(1.0f, 1.48f, params.highMidRatio);
+        params.highRatio = juce::jlimit(1.0f, 1.38f, params.highRatio);
         params.lowThresh = juce::jlimit(-24.0f, -6.0f, params.lowThresh);
         params.lowMidThresh = juce::jlimit(-24.0f, -6.0f, params.lowMidThresh);
         params.highMidThresh = juce::jlimit(-24.0f, -6.0f, params.highMidThresh);
         params.highThresh = juce::jlimit(-24.0f, -6.0f, params.highThresh);
-        params.lowWidth = juce::jlimit(0.0f, 0.22f, params.lowWidth);
-        params.lowMidWidth = juce::jlimit(0.85f, 1.42f, params.lowMidWidth);
-        params.highMidWidth = juce::jlimit(0.95f, 1.58f, params.highMidWidth);
-        params.highWidth = juce::jlimit(1.0f, 1.68f, params.highWidth);
-        params.maximizerThreshold = juce::jlimit(-12.8f, -0.6f, params.maximizerThreshold);
-        params.maximizerCeiling = juce::jlimit(-1.1f, -0.25f, params.maximizerCeiling);
-        params.maximizerRelease = juce::jlimit(60.0f, 180.0f, params.maximizerRelease);
+        params.lowWidth = juce::jlimit(0.50f, 0.95f, params.lowWidth);
+        params.lowMidWidth = juce::jlimit(0.88f, 1.12f, params.lowMidWidth);
+        params.highMidWidth = juce::jlimit(0.94f, 1.20f, params.highMidWidth);
+        params.highWidth = juce::jlimit(0.98f, 1.28f, params.highWidth);
+        params.maximizerThreshold = juce::jlimit(-6.0f, -0.4f, params.maximizerThreshold);
+        params.maximizerCeiling = juce::jlimit(-1.2f, -0.45f, params.maximizerCeiling);
+        params.maximizerRelease = juce::jlimit(105.0f, 190.0f, params.maximizerRelease);
         params.maximizerMode = chooseReferenceMaximizerMode(sourceFeatures,
                                                             referenceFeatures,
                                                             referenceMatch,

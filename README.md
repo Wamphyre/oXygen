@@ -2,7 +2,7 @@
 
 **oXygen** is a free and open-source mastering plugin built with C++ and JUCE. The project is focused on a practical mastering workflow: corrective EQ, dynamic resonance control, multiband control, stereo shaping, final loudness, an automatic Master Assistant that listens to the incoming mix and writes settings into the modules, and a Reference Match workflow that learns from an external reference file and adapts the rack toward that target.
 
-![Version](https://img.shields.io/badge/version-1.1.0-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.1-brightgreen)
 ![Format](https://img.shields.io/badge/format-VST3-blue)
 ![Codebase](https://img.shields.io/badge/codebase-macOS%20%7C%20Windows%20%7C%20Linux-blue)
 ![Validation](https://img.shields.io/badge/validation-macOS%20active%20%7C%20Windows%20active%20%7C%20Linux%20active-green)
@@ -16,7 +16,6 @@
 ## Index
 
 - [Features](#features)
-- [What's New in 1.1.0](#whats-new-in-110)
 - [Documentation](#documentation)
 - [System Requirements](#system-requirements)
 - [macOS Requirements](#macos)
@@ -51,19 +50,6 @@
 - **Native Single and Double Precision DSP**: Every processing module now has independent float and double signal paths, with no hidden conversion through float in double-precision hosts.
 - **Realtime-Safe Smoothing**: Filter coefficients, crossovers, gain, width, limiter tuning, and bypass transitions are smoothed to reduce zipper noise and block-boundary changes.
 - **Deterministic Analysis**: Master Assistant and Reference Match use BS.1770-style K-weighted loudness, gated integration, stereo spectral energy, robust tonal profiles, and reconstructed true-peak analysis.
-
-## What's New in 1.1.0
-
-Version `1.1.0` is a major DSP-quality update that keeps the existing rack, parameter IDs, and user-facing modules intact.
-
-- Rebuilt the multiband crossover topology with phase-matched branches and dry-delta recombination for transparent neutral settings.
-- Made EQ, Dynamic EQ, Multiband Compressor, Stereo Imager, Gain, and Maximizer processing independent of normal host block-size changes.
-- Reworked the Maximizer lookahead and release engine for lower CPU cost, smoother gain movement, and safer reconstructed peaks.
-- Added click-free, latency-aligned bypass behaviour throughout the processing chain.
-- Added native double-precision processing to every DSP module.
-- Improved Master Assistant and Reference Match with K-weighted gated loudness, higher-resolution stereo spectral analysis, and robust median tonal profiles.
-- Added automated DSP regression tests for neutral reconstruction, block-size consistency, double precision, true-peak containment, and Assistant output.
-- Pinned JUCE to `8.0.9` and removed the unnecessary WebKit2GTK build dependency on Linux.
 
 ## Documentation
 
@@ -204,7 +190,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DOXYGEN_ENABLE_NATIVE_OPTIMIZATIONS=O
 
 #### DSP regression tests
 
-The optional test target checks neutral multiband reconstruction, host block-size independence, native double precision, reconstructed true-peak containment, and Assistant analysis:
+The optional test target checks Assistant parameter conservation and a full-rack render for peak headroom, crest-factor preservation, finite output, and stereo-image retention:
 
 ```bash
 cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug -DOXYGEN_BUILD_TESTS=ON
