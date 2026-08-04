@@ -33,12 +33,12 @@
 ### Core Functionality
 - **Master Assistant**: Listens to up to 60 seconds of incoming audio, analyzes tonal balance, dynamics, stereo spread, loudness, and true peak behaviour, then proposes settings for the processing chain.
 - **Reference Match**: Loads an external `WAV` or `FLAC` reference, analyzes up to 60 seconds of that file plus up to 60 seconds of your incoming mix, then writes module settings that move the chain toward the reference profile, with strong priority on EQ matching.
-- **15-Band Graphic EQ**: Fixed-band mastering EQ from `30 Hz` to `20 kHz`, with allocation-free coefficient updates, interpolated gain changes, and a musical Q contour across the spectrum.
-- **Dynamic EQ**: A 4-band dynamic cut stage with sample-accurate, crest-adaptive detection for low cleanup, body control, presence taming, and air smoothing. It can be driven manually or written automatically by both Master Assistant and Reference Match.
-- **4-Band Multiband Compressor**: Low, Low-Mid, High-Mid, and High bands with phase-matched Linkwitz-Riley splitting, stereo-linked adaptive peak/RMS detection, soft knees, and program-dependent release behaviour.
-- **Stereo Imager**: Phase-matched multiband M/S width control with continuous correlation protection, low-end widening safeguards, and energy compensation.
+- **15-Band Graphic EQ**: Fixed-band mastering EQ from `30 Hz` to `20 kHz`, with smoothed gain changes and a musical Q contour across the spectrum.
+- **Dynamic EQ**: A 4-band dynamic cut stage focused on low cleanup, body control, presence taming, and air smoothing. It can be driven manually or written automatically by both Master Assistant and Reference Match.
+- **4-Band Multiband Compressor**: Low, Low-Mid, High-Mid, and High bands with stereo-linked detection, hybrid peak/RMS behaviour, and softer knee handling for better glue.
+- **Stereo Imager**: Multiband width control with safeguards intended to keep the low end more mono-compatible and prevent obviously unstable widening.
 - **Gain Stage**: Dedicated trim stage for workflow and level management inside the chain.
-- **Maximizer**: Final loudness processor with 4x reconstructed-peak detection, constant-time lookahead, program-dependent adaptive release, `Transparent` / `Loud` / `Safe` modes, latency-compensated bypass, and host latency reporting.
+- **Maximizer**: Final loudness processor with hybrid true-peak limiting, internal 4x oversampling, adaptive release, `Transparent` / `Loud` / `Safe` modes, latency-compensated bypass, and host latency reporting.
 - **Mode-Aware Automation**: `Master Assistant` and `Reference Match` now choose the maximizer mode automatically as part of their suggestion set.
 
 ### Audio Engine
@@ -47,8 +47,8 @@
 - **Reorder / Bypass / Collapse**: Each module can be moved, bypassed, or collapsed from the rack UI. The maximizer mode selector lives in the module header so the rack layout stays compact.
 - **Original vs Processed Analyzer**: The spectrum display overlays the incoming signal and the processed output so tonal changes can be checked visually.
 - **Mono / Stereo Compatibility**: The plugin supports mono and stereo bus layouts and routes the chain coherently through to the final output.
-- **Native Single and Double Precision DSP**: Every processing module now has independent float and double signal paths, with no hidden conversion through float in double-precision hosts.
-- **Realtime-Safe Smoothing**: Filter coefficients, crossovers, gain, width, limiter tuning, and bypass transitions are smoothed to reduce zipper noise and block-boundary changes.
+- **Single and Double Precision Host Paths**: The plugin accepts both float and double precision processing from the host while retaining the established v1.0.4 DSP transfer behaviour.
+- **Conservative Automation**: Master Assistant and Reference Match use bounded EQ, dynamics, width, and maximizer moves to preserve the source mix instead of forcing a loud, radio-style result.
 - **Deterministic Analysis**: Master Assistant and Reference Match use BS.1770-style K-weighted loudness, gated integration, stereo spectral energy, robust tonal profiles, and reconstructed true-peak analysis.
 
 ## Documentation

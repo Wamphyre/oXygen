@@ -1,133 +1,127 @@
 #include "EqualizerModule.h"
 #include "../GUI/EqualizerEditor.h"
 #include <cmath>
+#include <limits>
 
 namespace oxygen
 {
+
     EqualizerModule::EqualizerModule()
         : MasteringModule("Graphic EQ"),
           apvts(*this, nullptr, "Parameters", createParameterLayout())
     {
+        for (int i = 0; i < NumBands; ++i)
+        {
+            filters.push_back(std::make_unique<Filter>());
+            lastGains[i] = std::numeric_limits<float>::quiet_NaN();
+            smoothedGains[(size_t) i].setCurrentAndTargetValue(0.0f);
+        }
     }
 
-    EqualizerModule::~EqualizerModule() = default;
+    EqualizerModule::~EqualizerModule()
+    {
+    }
 
     juce::AudioProcessorValueTreeState::ParameterLayout EqualizerModule::createParameterLayout()
     {
         juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
         layout.add(std::make_unique<juce::AudioParameterBool>("Bypass", "Bypass", false));
 
-        for (int index = 0; index < NumBands; ++index)
+        for (int i = 0; i < NumBands; ++i)
         {
-            const auto frequencyName = Frequencies[index] >= 1000.0f
-                                     ? juce::String(Frequencies[index] / 1000.0f, 1) + "k"
-                                     : juce::String(static_cast<int>(Frequencies[index]));
+            juce::String freqStr;
+            if (Frequencies[i] >= 1000.0f)
+                freqStr = juce::String(Frequencies[i] / 1000.0f, 1) + "k";
+            else
+                freqStr = juce::String((int)Frequencies[i]);
+
             layout.add(std::make_unique<juce::AudioParameterFloat>(
-                "Gain" + juce::String(index), frequencyName + "Hz",
-                juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
+                "Gain" + juce::String(i),
+                freqStr + "Hz",
+                juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f),
+                0.0f));
         }
+
         return layout;
     }
 
-    void EqualizerModule::prepareToPlay(double sampleRate, int)
+    void EqualizerModule::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        prepareState(floatState, sampleRate);
-        prepareState(doubleState, sampleRate);
-    }
+        juce::dsp::ProcessSpec spec;
+        spec.sampleRate = sampleRate;
+        spec.maximumBlockSize = samplesPerBlock;
+        spec.numChannels = getTotalNumOutputChannels();
 
-    template <typename SampleType>
-    void EqualizerModule::prepareState(DspState<SampleType>& state, double sampleRate)
-    {
-        state.sampleRate = sampleRate;
-        state.coefficientCountdown = 0;
-        state.bypass.prepare(sampleRate);
-
-        const auto maxFrequency = static_cast<SampleType>(sampleRate * 0.45);
-        for (int band = 0; band < NumBands; ++band)
+        for (auto& filter : filters)
         {
-            const auto gainDb = static_cast<SampleType>(
-                apvts.getRawParameterValue("Gain" + juce::String(band))->load());
-            state.gainsDb[(size_t) band].reset(sampleRate, parameterSmoothingSeconds);
-            state.gainsDb[(size_t) band].setCurrentAndTargetValue(gainDb);
-            state.filters[(size_t) band].reset();
-            state.filters[(size_t) band].setCoefficients(
-                dsp::makePeakCoefficients(sampleRate,
-                    juce::jlimit(static_cast<SampleType>(20), maxFrequency,
-                                 static_cast<SampleType>(Frequencies[band])),
-                    static_cast<SampleType>(BandQValues[(size_t) band]), gainDb), 0);
+            filter->prepare(spec);
+            filter->reset();
         }
 
-        state.bypass.setBypassed(apvts.getRawParameterValue("Bypass")->load() > 0.5f);
+        for (int i = 0; i < NumBands; ++i)
+        {
+            smoothedGains[(size_t) i].reset(sampleRate, parameterSmoothingSeconds);
+            smoothedGains[(size_t) i].setCurrentAndTargetValue(apvts.getRawParameterValue("Gain" + juce::String(i))->load());
+        }
+
+        lastSampleRate = 0.0;
+        updateFilters(samplesPerBlock);
     }
 
     void EqualizerModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
     {
-        processBlockInternal(buffer, floatState);
-    }
-
-    void EqualizerModule::processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer&)
-    {
-        processBlockInternal(buffer, doubleState);
-    }
-
-    template <typename SampleType>
-    void EqualizerModule::processBlockInternal(juce::AudioBuffer<SampleType>& buffer,
-                                                DspState<SampleType>& state)
-    {
-        const int numChannels = buffer.getNumChannels();
-        const int numSamples = buffer.getNumSamples();
-        if (numChannels == 0 || numSamples == 0)
+        if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
             return;
 
-        for (int band = 0; band < NumBands; ++band)
+        updateFilters(buffer.getNumSamples());
+
+        juce::dsp::AudioBlock<float> block(buffer);
+        juce::dsp::ProcessContextReplacing<float> context(block);
+
+        // Process serially
+        for (auto& filter : filters)
+            filter->process(context);
+    }
+
+    void EqualizerModule::updateFilters(int numSamples)
+    {
+        const auto currentSampleRate = getSampleRate();
+        if (currentSampleRate <= 0.0)
+            return;
+
+        const bool sampleRateChanged = std::abs(currentSampleRate - lastSampleRate) > 1.0e-6;
+        const float maxFreq = (float) currentSampleRate * 0.45f;
+        if (maxFreq <= 20.0f)
+            return;
+
+        for (int i = 0; i < NumBands; ++i)
         {
-            state.gainsDb[(size_t) band].setTargetValue(static_cast<SampleType>(
-                apvts.getRawParameterValue("Gain" + juce::String(band))->load()));
-        }
-        state.bypass.setBypassed(apvts.getRawParameterValue("Bypass")->load() > 0.5f);
+            auto& smoothedGain = smoothedGains[(size_t) i];
+            smoothedGain.setTargetValue(apvts.getRawParameterValue("Gain" + juce::String(i))->load());
+            const float gainDb = (numSamples > 0)
+                               ? smoothedGain.skip(numSamples)
+                               : smoothedGain.getCurrentValue();
 
-        const auto maxFrequency = static_cast<SampleType>(state.sampleRate * 0.45);
-        std::array<SampleType*, 2> channelData {};
-        for (int channel = 0; channel < numChannels; ++channel)
-            channelData[(size_t) channel] = buffer.getWritePointer(channel);
-
-        for (int sample = 0; sample < numSamples; ++sample)
-        {
-            if (state.coefficientCountdown-- <= 0)
+            // Optimization: Only update if changed (epsilon check)
+            if (sampleRateChanged || !std::isfinite(lastGains[i]) || std::abs(gainDb - lastGains[i]) > 0.0025f)
             {
-                state.coefficientCountdown = coefficientUpdateInterval - 1;
-                for (int band = 0; band < NumBands; ++band)
-                {
-                    const auto gainDb = state.gainsDb[(size_t) band].skip(coefficientUpdateInterval);
-                    state.filters[(size_t) band].setCoefficients(
-                        dsp::makePeakCoefficients(state.sampleRate,
-                            juce::jlimit(static_cast<SampleType>(20), maxFrequency,
-                                         static_cast<SampleType>(Frequencies[band])),
-                            static_cast<SampleType>(BandQValues[(size_t) band]), gainDb),
-                        coefficientUpdateInterval);
-                }
-            }
+                lastGains[i] = gainDb;
+                const float gain = std::isfinite(gainDb) ? juce::Decibels::decibelsToGain(gainDb) : 1.0f;
+                const float q = BandQValues[(size_t) i];
+                const float safeFreq = juce::jlimit(20.0f, maxFreq, Frequencies[i]);
 
-            for (auto& filter : state.filters)
-                filter.advance();
-
-            const auto wetMix = state.bypass.getNextWetMix();
-            for (int channel = 0; channel < numChannels; ++channel)
-            {
-                const auto dry = channelData[(size_t) channel][sample];
-                auto wet = dry;
-                for (auto& filter : state.filters)
-                    wet = filter.processSample(channel, wet);
-
-                const auto value = dry + wetMix * (wet - dry);
-                channelData[(size_t) channel][sample]
-                    = std::isfinite(value) ? value : static_cast<SampleType>(0);
+                auto coeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(currentSampleRate, safeFreq, q, gain);
+                *filters[i]->state = *coeffs;
             }
         }
+
+        lastSampleRate = currentSampleRate;
     }
 
     juce::AudioProcessorEditor* EqualizerModule::createEditor()
     {
         return new EqualizerEditor(*this, apvts);
     }
+
 }

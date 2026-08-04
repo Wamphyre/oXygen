@@ -1,13 +1,11 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "../DSP/FourBandCrossover.h"
-#include "../DSP/SmoothedBypass.h"
 #include "../MasteringModule.h"
-#include <array>
 
 namespace oxygen
 {
+
     class MultibandCompressorModule : public MasteringModule
     {
     public:
@@ -16,63 +14,53 @@ namespace oxygen
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override;
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
-        void processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midiMessages) override;
 
         bool hasEditor() const override { return true; }
         juce::AudioProcessorEditor* createEditor() override;
 
+        // Parameter layout
         static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
         juce::AudioProcessorValueTreeState apvts;
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
 
     private:
-        template <typename SampleType>
+        using Filter = juce::dsp::LinkwitzRileyFilter<float>;
+
+        struct BandParams
+        {
+            float thresh = -10.0f;
+            float ratio = 2.0f;
+            float attack = 10.0f;
+            float release = 100.0f;
+        };
+
         struct BandRuntimeState
         {
-            SampleType envelope = 0;
-            SampleType rmsPower = 0;
-            juce::LinearSmoothedValue<SampleType> thresholdDb;
-            juce::LinearSmoothedValue<SampleType> ratioSlope;
-            juce::LinearSmoothedValue<SampleType> attackCoeff;
-            juce::LinearSmoothedValue<SampleType> releaseFastCoeff;
-            juce::LinearSmoothedValue<SampleType> releaseSlowCoeff;
-            juce::LinearSmoothedValue<SampleType> makeupGain;
+            float thresholdDb = -10.0f;
+            float ratioInverseMinusOne = -0.5f;
+            float attackCoeff = 0.0f;
+            float releaseCoeff = 0.0f;
+            float envelope = 0.0f;
         };
 
-        template <typename SampleType>
-        struct DspState
-        {
-            dsp::FourBandCrossover<SampleType> crossover;
-            std::array<juce::AudioBuffer<SampleType>, 4> bandBuffers;
-            juce::AudioBuffer<SampleType> dryBuffer;
-            std::array<BandRuntimeState<SampleType>, 4> bands;
-            juce::SmoothedValue<SampleType, juce::ValueSmoothingTypes::Multiplicative> lowMidX;
-            juce::SmoothedValue<SampleType, juce::ValueSmoothingTypes::Multiplicative> midHighX;
-            juce::SmoothedValue<SampleType, juce::ValueSmoothingTypes::Multiplicative> highX;
-            dsp::SmoothedBypass<SampleType> bypass;
-            double sampleRate = 44100.0;
-            int maxBlockSize = 0;
-            int numChannels = 0;
-        };
+        Filter crossoverLowMid;
+        Filter crossoverMidHigh;
+        Filter crossoverHigh;
 
-        DspState<float> floatState;
-        DspState<double> doubleState;
+        // Temporary buffers for bands
+        juce::AudioBuffer<float> bufferLow, bufferLowMid, bufferHighMid, bufferHigh;
 
-        template <typename SampleType>
-        void prepareState(DspState<SampleType>& state, double sampleRate, int samplesPerBlock);
+        // Parameter caching for optimization
+        float lastLowMidX = -1.0f, lastMidHighX = -1.0f, lastHighX = -1.0f;
+        std::array<BandParams, 4> lastBandParams;
+        std::array<BandRuntimeState, 4> bandRuntimeStates;
+        double lastSampleRate = 0.0;
 
-        template <typename SampleType>
-        void updateTargets(DspState<SampleType>& state, bool snap);
-
-        template <typename SampleType>
-        void processBlockInternal(juce::AudioBuffer<SampleType>& buffer, DspState<SampleType>& state);
-
-        template <typename SampleType>
-        void processBandToDelta(juce::AudioBuffer<SampleType>& bandBuffer,
-                                BandRuntimeState<SampleType>& state,
-                                double sampleRate,
-                                int numSamples);
+        // Helper to update parameters
+        void updateParameters();
+        void processStereoLinkedBand(juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultibandCompressorModule)
     };
+
 }

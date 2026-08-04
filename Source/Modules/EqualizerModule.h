@@ -1,13 +1,12 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "../DSP/SmoothedBiquad.h"
-#include "../DSP/SmoothedBypass.h"
 #include "../MasteringModule.h"
 #include <array>
 
 namespace oxygen
 {
+
     class EqualizerModule : public MasteringModule
     {
     public:
@@ -16,15 +15,16 @@ namespace oxygen
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override;
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
-        void processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midiMessages) override;
 
         bool hasEditor() const override { return true; }
         juce::AudioProcessorEditor* createEditor() override;
 
+        // Parameter layout
         static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
         juce::AudioProcessorValueTreeState apvts;
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
 
+        // 15 Bands: 30, 40, 60, 100, 180, 300, 500, 900, 1.5k, 2.5k, 4k, 6k, 10k, 15k, 20k
         static constexpr int NumBands = 15;
         static constexpr float Frequencies[NumBands] = {
             30.0f, 40.0f, 60.0f, 100.0f,
@@ -40,27 +40,21 @@ namespace oxygen
         };
 
     private:
-        template <typename SampleType>
-        struct DspState
-        {
-            std::array<dsp::SmoothedBiquad<SampleType>, NumBands> filters;
-            std::array<juce::LinearSmoothedValue<SampleType>, NumBands> gainsDb;
-            dsp::SmoothedBypass<SampleType> bypass;
-            double sampleRate = 44100.0;
-            int coefficientCountdown = 0;
-        };
-
-        static constexpr int coefficientUpdateInterval = 16;
         static constexpr double parameterSmoothingSeconds = 0.035;
-        DspState<float> floatState;
-        DspState<double> doubleState;
+        // One peak filter per EQ band, duplicated across all active channels.
 
-        template <typename SampleType>
-        void prepareState(DspState<SampleType>& state, double sampleRate);
+        using MonoFilter = juce::dsp::IIR::Filter<float>;
+        using Filter = juce::dsp::ProcessorDuplicator<MonoFilter, juce::dsp::IIR::Coefficients<float>>;
+        std::vector<std::unique_ptr<Filter>> filters;
+        std::array<juce::LinearSmoothedValue<float>, NumBands> smoothedGains;
 
-        template <typename SampleType>
-        void processBlockInternal(juce::AudioBuffer<SampleType>& buffer, DspState<SampleType>& state);
+        float lastGains[NumBands];
+        double lastSampleRate = 0.0;
+
+        // Helper to update filters
+        void updateFilters(int numSamples);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(EqualizerModule)
     };
+
 }

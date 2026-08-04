@@ -1,19 +1,16 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "../DSP/SmoothedBypass.h"
 #include "../MasteringModule.h"
-#include <cstdint>
-#include <vector>
 
 namespace oxygen
 {
+
     class MaximizerModule : public MasteringModule
     {
     public:
         static constexpr double lookaheadTimeMs = 5.0;
         static constexpr size_t oversamplingFactorExponent = 2;
-
         enum class Mode
         {
             Transparent = 0,
@@ -26,11 +23,11 @@ namespace oxygen
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override;
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
-        void processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midiMessages) override;
 
         bool hasEditor() const override { return true; }
         juce::AudioProcessorEditor* createEditor() override;
 
+        // Parameter layout
         static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
         juce::AudioProcessorValueTreeState apvts;
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
@@ -39,66 +36,36 @@ namespace oxygen
         static constexpr double parameterSmoothingMs = 20.0;
         static constexpr size_t maxSupportedChannels = 2;
 
-        template <typename SampleType>
-        struct DspState
+        float lastThreshold = -100.0f, lastRelease = -1.0f, lastCeiling = -100.0f;
+        int lastModeIndex = -1;
+        float currentGain = 1.0f;
+        int lookaheadSamples = 0;
+        int oversampledLookaheadSamples = 0;
+        int totalLatencySamples = 0;
+        int delayWritePosition = 0;
+        int bypassDelayWritePosition = 0;
+        double currentSampleRate = 44100.0;
+        double currentOversampledRate = 44100.0;
+        juce::dsp::Oversampling<float> oversampling
         {
-            juce::dsp::Oversampling<SampleType> oversampling
-            {
-                maxSupportedChannels,
-                oversamplingFactorExponent,
-                juce::dsp::Oversampling<SampleType>::filterHalfBandFIREquiripple,
-                true,
-                true
-            };
-            juce::LinearSmoothedValue<SampleType> inputDrive;
-            juce::LinearSmoothedValue<SampleType> ceilingGain;
-            juce::LinearSmoothedValue<SampleType> releaseMs;
-            juce::LinearSmoothedValue<SampleType> modeMorph;
-            dsp::SmoothedBypass<SampleType> bypass;
-            juce::AudioBuffer<SampleType> lookaheadDelay;
-            juce::AudioBuffer<SampleType> latencyDelay;
-            juce::AudioBuffer<SampleType> alignedDry;
-            std::vector<SampleType> minimumValues;
-            std::vector<std::int64_t> minimumIndices;
-            std::vector<SampleType> previousDrivenSamples;
-            double sampleRate = 44100.0;
-            double oversampledRate = 176400.0;
-            SampleType currentGain = 1;
-            SampleType shortPower = 0;
-            SampleType longPower = 0;
-            int oversampledLookaheadSamples = 1;
-            int totalLatencySamples = 0;
-            int lookaheadWritePosition = 0;
-            int latencyWritePosition = 0;
-            int minimumHead = 0;
-            int minimumTail = 0;
-            int minimumCapacity = 0;
-            int maximumBlockSize = 0;
-            std::int64_t sampleCounter = 0;
+            maxSupportedChannels,
+            oversamplingFactorExponent,
+            juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple,
+            true,
+            true
         };
+        juce::LinearSmoothedValue<float> inputDriveSmoothed;
+        juce::LinearSmoothedValue<float> ceilingGainSmoothed;
+        juce::AudioBuffer<float> delayBuffer;
+        juce::AudioBuffer<float> bypassDelayBuffer;
+        std::vector<float> gainReductionBuffer;
+        std::vector<float> previousDrivenSamples;
 
-        DspState<float> floatState;
-        DspState<double> doubleState;
-
-        template <typename SampleType>
-        void prepareState(DspState<SampleType>& state, double sampleRate, int samplesPerBlock);
-
-        template <typename SampleType>
-        void resetState(DspState<SampleType>& state);
-
-        template <typename SampleType>
-        void updateTargets(DspState<SampleType>& state, bool snap);
-
-        template <typename SampleType>
-        void processBlockInternal(juce::AudioBuffer<SampleType>& buffer, DspState<SampleType>& state);
-
-        template <typename SampleType>
-        void renderLatencyMatchedDry(const juce::AudioBuffer<SampleType>& input,
-                                     DspState<SampleType>& state);
-
-        template <typename SampleType>
-        void pushMinimum(DspState<SampleType>& state, SampleType value);
+        void updateParameters();
+        void resetLimiterState();
+        void processBypassDelay(juce::AudioBuffer<float>& buffer, bool writeToOutput);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MaximizerModule)
     };
+
 }

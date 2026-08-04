@@ -8,19 +8,16 @@ namespace oxygen
     {
         constexpr float softKneeWidthDb = 3.5f;
         constexpr float dynamicResponseRatio = 1.35f;
-        constexpr double parameterSmoothingSeconds = 0.025;
         constexpr std::array<float, DynamicEqModule::NumBands> defaultThresholds { -26.0f, -28.0f, -30.0f, -32.0f };
         constexpr std::array<float, DynamicEqModule::NumBands> attackTimesMs { 16.0f, 11.0f, 4.5f, 2.2f };
         constexpr std::array<float, DynamicEqModule::NumBands> releaseTimesMs { 170.0f, 130.0f, 90.0f, 65.0f };
 
-        template <typename SampleType>
-        SampleType timeCoefficient(double sampleRate, SampleType milliseconds)
+        float computeTimeCoefficient(double sampleRate, float timeMs)
         {
-            if (sampleRate <= 0.0 || milliseconds <= static_cast<SampleType>(0))
-                return static_cast<SampleType>(0);
+            if (sampleRate <= 0.0 || timeMs <= 0.0f)
+                return 0.0f;
 
-            return std::exp(static_cast<SampleType>(-1)
-                            / (static_cast<SampleType>(0.001 * sampleRate) * milliseconds));
+            return std::exp(-1.0f / (0.001f * timeMs * (float) sampleRate));
         }
     }
 
@@ -28,6 +25,15 @@ namespace oxygen
         : MasteringModule("Dynamic EQ"),
           apvts(*this, nullptr, "Parameters", createParameterLayout())
     {
+        for (int band = 0; band < NumBands; ++band)
+        {
+            isolationFilters[(size_t) band] = std::make_unique<Filter>();
+            dynamicFilters[(size_t) band] = std::make_unique<Filter>();
+            lastThresholds[(size_t) band] = std::numeric_limits<float>::quiet_NaN();
+            lastRanges[(size_t) band] = std::numeric_limits<float>::quiet_NaN();
+            lastAppliedCuts[(size_t) band] = std::numeric_limits<float>::quiet_NaN();
+            runtimeStates[(size_t) band].thresholdDb = defaultThresholds[(size_t) band];
+        }
     }
 
     DynamicEqModule::~DynamicEqModule() = default;
@@ -40,202 +46,240 @@ namespace oxygen
         const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
         for (int band = 0; band < NumBands; ++band)
         {
-            const juce::String prefix(bandNames[band]);
+            const juce::String prefix = bandNames[band];
             layout.add(std::make_unique<juce::AudioParameterFloat>(
-                prefix + "Thresh", prefix + " Threshold",
-                juce::NormalisableRange<float>(-48.0f, -6.0f, 0.1f), defaultThresholds[(size_t) band]));
+                prefix + "Thresh",
+                prefix + " Threshold",
+                juce::NormalisableRange<float>(-48.0f, -6.0f, 0.1f),
+                defaultThresholds[(size_t) band]));
             layout.add(std::make_unique<juce::AudioParameterFloat>(
-                prefix + "Range", prefix + " Range",
-                juce::NormalisableRange<float>(0.0f, 12.0f, 0.1f), 0.0f));
+                prefix + "Range",
+                prefix + " Range",
+                juce::NormalisableRange<float>(0.0f, 12.0f, 0.1f),
+                0.0f));
         }
+
         return layout;
     }
 
-    void DynamicEqModule::prepareToPlay(double sampleRate, int)
+    void DynamicEqModule::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        prepareState(floatState, sampleRate);
-        prepareState(doubleState, sampleRate);
-    }
+        juce::dsp::ProcessSpec spec;
+        spec.sampleRate = sampleRate;
+        spec.maximumBlockSize = (juce::uint32) juce::jmax(1, samplesPerBlock);
+        spec.numChannels = (juce::uint32) juce::jmax(1, getTotalNumOutputChannels());
 
-    template <typename SampleType>
-    void DynamicEqModule::prepareState(DspState<SampleType>& state, double sampleRate)
-    {
-        state.sampleRate = sampleRate;
-        state.coefficientCountdown = 0;
-        state.bypass.prepare(sampleRate);
-
-        const auto maxFrequency = static_cast<SampleType>(sampleRate * 0.45);
+        const float maxFreq = (float) sampleRate * 0.45f;
         for (int band = 0; band < NumBands; ++band)
         {
-            const auto frequency = juce::jlimit(static_cast<SampleType>(20), maxFrequency,
-                                                static_cast<SampleType>(CenterFrequencies[(size_t) band]));
-            const auto q = static_cast<SampleType>(BandQValues[(size_t) band]);
-            state.detectorFilters[(size_t) band].reset();
-            state.dynamicFilters[(size_t) band].reset();
-            state.detectorFilters[(size_t) band].setCoefficients(
-                dsp::makeBandPassCoefficients(sampleRate, frequency, q), 0);
-            state.dynamicFilters[(size_t) band].setCoefficients(
-                dsp::makePeakCoefficients(sampleRate, frequency, q, static_cast<SampleType>(0)), 0);
+            auto& detectorFilter = isolationFilters[(size_t) band];
+            detectorFilter->prepare(spec);
+            detectorFilter->reset();
 
-            auto& runtime = state.bands[(size_t) band];
-            runtime.envelope = 0;
-            runtime.rmsPower = 0;
-            runtime.currentReductionDb = 0;
-            runtime.detectorAttackCoeff = timeCoefficient(sampleRate,
-                static_cast<SampleType>(attackTimesMs[(size_t) band]));
-            runtime.detectorReleaseCoeff = timeCoefficient(sampleRate,
-                static_cast<SampleType>(releaseTimesMs[(size_t) band]));
-            runtime.reductionAttackCoeff = timeCoefficient(sampleRate,
-                static_cast<SampleType>(juce::jmax(0.8f, attackTimesMs[(size_t) band] * 0.65f)));
-            runtime.reductionReleaseCoeff = timeCoefficient(sampleRate,
-                static_cast<SampleType>(releaseTimesMs[(size_t) band] * 1.15f));
-            runtime.thresholdDb.reset(sampleRate, parameterSmoothingSeconds);
-            runtime.maxCutDb.reset(sampleRate, parameterSmoothingSeconds);
+            auto& dynamicFilter = dynamicFilters[(size_t) band];
+            dynamicFilter->prepare(spec);
+            dynamicFilter->reset();
 
-            const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
-            const juce::String prefix(bandNames[band]);
-            runtime.thresholdDb.setCurrentAndTargetValue(static_cast<SampleType>(
-                apvts.getRawParameterValue(prefix + "Thresh")->load()));
-            runtime.maxCutDb.setCurrentAndTargetValue(static_cast<SampleType>(
-                apvts.getRawParameterValue(prefix + "Range")->load()));
+            const float safeFreq = juce::jlimit(20.0f, maxFreq, CenterFrequencies[(size_t) band]);
+            auto detectorCoeffs = juce::dsp::IIR::Coefficients<float>::makeBandPass(sampleRate,
+                                                                                     safeFreq,
+                                                                                     BandQValues[(size_t) band]);
+            auto dynamicCoeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(sampleRate,
+                                                                                      safeFreq,
+                                                                                      BandQValues[(size_t) band],
+                                                                                      1.0f);
+            *detectorFilter->state = *detectorCoeffs;
+            *dynamicFilter->state = *dynamicCoeffs;
+
+            bandBuffers[(size_t) band].setSize((int) spec.numChannels, samplesPerBlock, false, false, true);
+            runtimeStates[(size_t) band].attackCoeff = computeTimeCoefficient(sampleRate, attackTimesMs[(size_t) band]);
+            runtimeStates[(size_t) band].releaseCoeff = computeTimeCoefficient(sampleRate, releaseTimesMs[(size_t) band]);
+            runtimeStates[(size_t) band].envelope = 0.0f;
+            runtimeStates[(size_t) band].currentGainReductionDb = 0.0f;
         }
 
-        state.bypass.setBypassed(apvts.getRawParameterValue("Bypass")->load() > 0.5f);
+        dryInputBuffer.setSize((int) spec.numChannels, samplesPerBlock, false, false, true);
+        lastSampleRate = 0.0;
+        updateFiltersAndParameters();
     }
 
     void DynamicEqModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
     {
-        processBlockInternal(buffer, floatState);
-    }
+        if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
+            return;
 
-    void DynamicEqModule::processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer&)
-    {
-        processBlockInternal(buffer, doubleState);
-    }
-
-    template <typename SampleType>
-    void DynamicEqModule::processBlockInternal(juce::AudioBuffer<SampleType>& buffer,
-                                                DspState<SampleType>& state)
-    {
         const int numChannels = buffer.getNumChannels();
         const int numSamples = buffer.getNumSamples();
         if (numChannels == 0 || numSamples == 0)
             return;
 
-        const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
+        updateFiltersAndParameters();
+
+        if (dryInputBuffer.getNumChannels() != numChannels || dryInputBuffer.getNumSamples() < numSamples)
+            dryInputBuffer.setSize(numChannels, numSamples, false, false, true);
+
+        dryInputBuffer.makeCopyOf(buffer, true);
+        const auto sampleRate = getSampleRate();
+        const float maxFreq = (float) sampleRate * 0.45f;
+
         for (int band = 0; band < NumBands; ++band)
         {
-            const juce::String prefix(bandNames[band]);
-            state.bands[(size_t) band].thresholdDb.setTargetValue(static_cast<SampleType>(
-                juce::jlimit(-48.0f, -6.0f, apvts.getRawParameterValue(prefix + "Thresh")->load())));
-            state.bands[(size_t) band].maxCutDb.setTargetValue(static_cast<SampleType>(
-                juce::jlimit(0.0f, 12.0f, apvts.getRawParameterValue(prefix + "Range")->load())));
-        }
-        state.bypass.setBypassed(apvts.getRawParameterValue("Bypass")->load() > 0.5f);
+            auto& state = runtimeStates[(size_t) band];
+            auto& bandBuffer = bandBuffers[(size_t) band];
+            if (bandBuffer.getNumChannels() != numChannels || bandBuffer.getNumSamples() < numSamples)
+                bandBuffer.setSize(numChannels, numSamples, false, false, true);
 
-        const auto maxFrequency = static_cast<SampleType>(state.sampleRate * 0.45);
-        const auto rmsCoeff = timeCoefficient(state.sampleRate, static_cast<SampleType>(22));
-        std::array<SampleType*, 2> channels {};
+            bandBuffer.makeCopyOf(dryInputBuffer, true);
+
+            juce::dsp::AudioBlock<float> block(bandBuffer);
+            juce::dsp::ProcessContextReplacing<float> context(block);
+            isolationFilters[(size_t) band]->process(context);
+
+            const float targetCutDb = (state.maxCutDb > 0.001f)
+                ? analyseDynamicBand(bandBuffer, state)
+                : 0.0f;
+
+            if (!std::isfinite(lastAppliedCuts[(size_t) band])
+                || std::abs(targetCutDb - lastAppliedCuts[(size_t) band]) > 0.05f)
+            {
+                const float safeFreq = juce::jlimit(20.0f, maxFreq, CenterFrequencies[(size_t) band]);
+                auto dynamicCoeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(sampleRate,
+                                                                                          safeFreq,
+                                                                                          BandQValues[(size_t) band],
+                                                                                          juce::Decibels::decibelsToGain(-targetCutDb));
+                *dynamicFilters[(size_t) band]->state = *dynamicCoeffs;
+                lastAppliedCuts[(size_t) band] = targetCutDb;
+            }
+
+            if (targetCutDb > 0.001f)
+            {
+                juce::dsp::AudioBlock<float> mainBlock(buffer);
+                juce::dsp::ProcessContextReplacing<float> mainContext(mainBlock);
+                dynamicFilters[(size_t) band]->process(mainContext);
+            }
+        }
+
         for (int channel = 0; channel < numChannels; ++channel)
-            channels[(size_t) channel] = buffer.getWritePointer(channel);
+        {
+            auto* channelData = buffer.getWritePointer(channel);
+            for (int sample = 0; sample < numSamples; ++sample)
+            {
+                if (!std::isfinite(channelData[sample]))
+                    channelData[sample] = 0.0f;
+            }
+        }
+    }
+
+    void DynamicEqModule::updateFiltersAndParameters()
+    {
+        const double sampleRate = getSampleRate();
+        if (sampleRate <= 0.0)
+            return;
+
+        const bool sampleRateChanged = std::abs(sampleRate - lastSampleRate) > 1.0e-6;
+        const float maxFreq = (float) sampleRate * 0.45f;
+        const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
+
+        for (int band = 0; band < NumBands; ++band)
+        {
+            if (sampleRateChanged)
+            {
+                const float safeFreq = juce::jlimit(20.0f, maxFreq, CenterFrequencies[(size_t) band]);
+                auto detectorCoeffs = juce::dsp::IIR::Coefficients<float>::makeBandPass(sampleRate,
+                                                                                         safeFreq,
+                                                                                         BandQValues[(size_t) band]);
+                auto dynamicCoeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(sampleRate,
+                                                                                          safeFreq,
+                                                                                          BandQValues[(size_t) band],
+                                                                                          juce::Decibels::decibelsToGain(
+                                                                                              -runtimeStates[(size_t) band].currentGainReductionDb));
+                *isolationFilters[(size_t) band]->state = *detectorCoeffs;
+                *dynamicFilters[(size_t) band]->state = *dynamicCoeffs;
+                lastAppliedCuts[(size_t) band] = runtimeStates[(size_t) band].currentGainReductionDb;
+                runtimeStates[(size_t) band].attackCoeff = computeTimeCoefficient(sampleRate, attackTimesMs[(size_t) band]);
+                runtimeStates[(size_t) band].releaseCoeff = computeTimeCoefficient(sampleRate, releaseTimesMs[(size_t) band]);
+            }
+
+            const juce::String prefix = bandNames[band];
+            const float thresholdDb = juce::jlimit(-48.0f, -6.0f,
+                                                   apvts.getRawParameterValue(prefix + "Thresh")->load());
+            const float rangeDb = juce::jlimit(0.0f, 12.0f,
+                                               apvts.getRawParameterValue(prefix + "Range")->load());
+
+            if (sampleRateChanged
+                || std::abs(thresholdDb - lastThresholds[(size_t) band]) > 0.001f
+                || std::abs(rangeDb - lastRanges[(size_t) band]) > 0.001f)
+            {
+                runtimeStates[(size_t) band].thresholdDb = thresholdDb;
+                runtimeStates[(size_t) band].maxCutDb = rangeDb;
+                lastThresholds[(size_t) band] = thresholdDb;
+                lastRanges[(size_t) band] = rangeDb;
+            }
+        }
+
+        lastSampleRate = sampleRate;
+    }
+
+    float DynamicEqModule::analyseDynamicBand(const juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state)
+    {
+        const int numChannels = bandBuffer.getNumChannels();
+        const int numSamples = bandBuffer.getNumSamples();
+        if (numChannels == 0 || numSamples == 0 || state.maxCutDb <= 0.001f)
+            return 0.0f;
+
+        float peakReductionDb = 0.0f;
+        float lastReductionDb = 0.0f;
 
         for (int sample = 0; sample < numSamples; ++sample)
         {
-            std::array<SampleType, 2> dryFrame {};
-            for (int channel = 0; channel < numChannels; ++channel)
-                dryFrame[(size_t) channel] = channels[(size_t) channel][sample];
-
-            for (auto& filter : state.detectorFilters)
-                filter.advance();
-
-            for (int band = 0; band < NumBands; ++band)
-            {
-                SampleType peak = 0;
-                SampleType meanSquare = 0;
-                for (int channel = 0; channel < numChannels; ++channel)
-                {
-                    const auto isolated = state.detectorFilters[(size_t) band].processSample(
-                        channel, dryFrame[(size_t) channel]);
-                    peak = juce::jmax(peak, std::abs(isolated));
-                    meanSquare += isolated * isolated;
-                }
-                meanSquare /= static_cast<SampleType>(juce::jmax(1, numChannels));
-
-                auto& runtime = state.bands[(size_t) band];
-                runtime.rmsPower = rmsCoeff * runtime.rmsPower
-                                 + (static_cast<SampleType>(1) - rmsCoeff) * meanSquare;
-                const auto rms = std::sqrt(juce::jmax(runtime.rmsPower,
-                                                      static_cast<SampleType>(1.0e-20)));
-                const auto crestDb = juce::Decibels::gainToDecibels(
-                    juce::jmax(peak / juce::jmax(rms, static_cast<SampleType>(1.0e-10)),
-                               static_cast<SampleType>(1.0e-10)));
-                const auto peakBlend = juce::jlimit(static_cast<SampleType>(0.28),
-                                                    static_cast<SampleType>(0.90),
-                                                    static_cast<SampleType>(0.28)
-                                                      + crestDb / static_cast<SampleType>(15));
-                const auto detector = rms + peakBlend * (peak - rms);
-                const auto detectorCoeff = detector > runtime.envelope
-                                         ? runtime.detectorAttackCoeff
-                                         : runtime.detectorReleaseCoeff;
-                runtime.envelope = detectorCoeff * runtime.envelope
-                                 + (static_cast<SampleType>(1) - detectorCoeff) * detector;
-
-                const auto thresholdDb = runtime.thresholdDb.getNextValue();
-                const auto maxCutDb = runtime.maxCutDb.getNextValue();
-                const auto envelopeDb = juce::Decibels::gainToDecibels(
-                    juce::jmax(runtime.envelope, static_cast<SampleType>(1.0e-12)));
-                const auto overDb = envelopeDb - thresholdDb;
-                SampleType desiredReductionDb = 0;
-                if (overDb >= static_cast<SampleType>(softKneeWidthDb * 0.5f))
-                    desiredReductionDb = overDb;
-                else if (overDb > static_cast<SampleType>(-softKneeWidthDb * 0.5f))
-                {
-                    const auto knee = overDb + static_cast<SampleType>(softKneeWidthDb * 0.5f);
-                    desiredReductionDb = knee * knee / static_cast<SampleType>(2.0f * softKneeWidthDb);
-                }
-
-                desiredReductionDb = juce::jmin(maxCutDb,
-                    desiredReductionDb * static_cast<SampleType>(dynamicResponseRatio));
-                const auto reductionCoeff = desiredReductionDb > runtime.currentReductionDb
-                                          ? runtime.reductionAttackCoeff
-                                          : runtime.reductionReleaseCoeff;
-                runtime.currentReductionDb = reductionCoeff * runtime.currentReductionDb
-                                           + (static_cast<SampleType>(1) - reductionCoeff) * desiredReductionDb;
-                runtime.currentReductionDb = juce::jlimit(static_cast<SampleType>(0), maxCutDb,
-                                                          runtime.currentReductionDb);
-            }
-
-            if (state.coefficientCountdown-- <= 0)
-            {
-                state.coefficientCountdown = coefficientUpdateInterval - 1;
-                for (int band = 0; band < NumBands; ++band)
-                {
-                    const auto frequency = juce::jlimit(static_cast<SampleType>(20), maxFrequency,
-                        static_cast<SampleType>(CenterFrequencies[(size_t) band]));
-                    state.dynamicFilters[(size_t) band].setCoefficients(
-                        dsp::makePeakCoefficients(state.sampleRate, frequency,
-                            static_cast<SampleType>(BandQValues[(size_t) band]),
-                            -state.bands[(size_t) band].currentReductionDb),
-                        coefficientUpdateInterval);
-                }
-            }
-
-            for (auto& filter : state.dynamicFilters)
-                filter.advance();
-
-            const auto wetMix = state.bypass.getNextWetMix();
+            float peakDetector = 0.0f;
+            double sumSquares = 0.0;
             for (int channel = 0; channel < numChannels; ++channel)
             {
-                auto wet = dryFrame[(size_t) channel];
-                for (auto& filter : state.dynamicFilters)
-                    wet = filter.processSample(channel, wet);
-
-                const auto value = dryFrame[(size_t) channel]
-                                 + wetMix * (wet - dryFrame[(size_t) channel]);
-                channels[(size_t) channel][sample]
-                    = std::isfinite(value) ? value : static_cast<SampleType>(0);
+                const float value = bandBuffer.getReadPointer(channel)[sample];
+                peakDetector = juce::jmax(peakDetector, std::abs(value));
+                sumSquares += (double) value * (double) value;
             }
+
+            const float rmsDetector = std::sqrt((float) (sumSquares / (double) numChannels));
+            const float detector = juce::jmax(peakDetector * 0.82f, rmsDetector * 1.20f);
+
+            const float coefficient = (detector > state.envelope) ? state.attackCoeff : state.releaseCoeff;
+            state.envelope = coefficient * state.envelope + (1.0f - coefficient) * detector;
+
+            float gainReductionDb = 0.0f;
+            if (state.envelope > 0.0f)
+            {
+                const float envelopeDb = juce::Decibels::gainToDecibels(state.envelope, -160.0f);
+                const float overDb = envelopeDb - state.thresholdDb;
+
+                if (2.0f * overDb <= -softKneeWidthDb)
+                {
+                    gainReductionDb = 0.0f;
+                }
+                else if (2.0f * std::abs(overDb) < softKneeWidthDb)
+                {
+                    const float kneeDelta = overDb + (softKneeWidthDb * 0.5f);
+                    gainReductionDb = (kneeDelta * kneeDelta) / (2.0f * softKneeWidthDb);
+                }
+                else if (overDb > 0.0f)
+                {
+                    gainReductionDb = overDb;
+                }
+            }
+
+            gainReductionDb = juce::jmin(state.maxCutDb, gainReductionDb * dynamicResponseRatio);
+            peakReductionDb = juce::jmax(peakReductionDb, gainReductionDb);
+            lastReductionDb = gainReductionDb;
         }
+
+        const float weightedTargetDb = juce::jlimit(0.0f,
+                                                    state.maxCutDb,
+                                                    (0.56f * lastReductionDb) + (0.44f * peakReductionDb));
+        const float blockSmoothing = (weightedTargetDb > state.currentGainReductionDb) ? 0.58f : 0.24f;
+        state.currentGainReductionDb += (weightedTargetDb - state.currentGainReductionDb) * blockSmoothing;
+        state.currentGainReductionDb = juce::jlimit(0.0f, state.maxCutDb, state.currentGainReductionDb);
+        return state.currentGainReductionDb;
     }
 
     juce::AudioProcessorEditor* DynamicEqModule::createEditor()
