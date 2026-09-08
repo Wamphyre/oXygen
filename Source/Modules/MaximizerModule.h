@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include "../MasteringModule.h"
+#include "../DSP/SlidingMinimum.h"
 
 namespace oxygen
 {
@@ -58,7 +59,7 @@ namespace oxygen
         juce::LinearSmoothedValue<float> ceilingGainSmoothed;
         juce::AudioBuffer<float> delayBuffer;
         juce::AudioBuffer<float> bypassDelayBuffer;
-        std::vector<float> gainReductionBuffer;
+        dsp::SlidingMinimum gainReductionMinimum;
         std::vector<float> previousDrivenSamples;
 
         void updateParameters();

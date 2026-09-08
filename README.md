@@ -2,7 +2,7 @@
 
 **oXygen** is a free and open-source mastering plugin built with C++ and JUCE. The project is focused on a practical mastering workflow: corrective EQ, dynamic resonance control, multiband control, stereo shaping, final loudness, an automatic Master Assistant that listens to the incoming mix and writes settings into the modules, and a Reference Match workflow that learns from an external reference file and adapts the rack toward that target.
 
-![Version](https://img.shields.io/badge/version-1.1.1-brightgreen)
+![Version](https://img.shields.io/badge/version-1.2.1-brightgreen)
 ![Format](https://img.shields.io/badge/format-VST3-blue)
 ![Codebase](https://img.shields.io/badge/codebase-macOS%20%7C%20Windows%20%7C%20Linux-blue)
 ![Validation](https://img.shields.io/badge/validation-macOS%20active%20%7C%20Windows%20active%20%7C%20Linux%20active-green)
@@ -47,14 +47,29 @@
 - **Reorder / Bypass / Collapse**: Each module can be moved, bypassed, or collapsed from the rack UI. The maximizer mode selector lives in the module header so the rack layout stays compact.
 - **Original vs Processed Analyzer**: The spectrum display overlays the incoming signal and the processed output so tonal changes can be checked visually.
 - **Mono / Stereo Compatibility**: The plugin supports mono and stereo bus layouts and routes the chain coherently through to the final output.
-- **Single and Double Precision Host Paths**: The plugin accepts both float and double precision processing from the host while retaining the established v1.0.4 DSP transfer behaviour.
-- **Conservative Automation**: Master Assistant and Reference Match use bounded EQ, dynamics, width, and maximizer moves to preserve the source mix instead of forcing a loud, radio-style result.
+- **Single and Double Precision Host Paths**: The plugin accepts both float and double precision processing from the host with consistent processing of variable host block lengths.
+- **Measured Automation**: Master Assistant and Reference Match render the proposed pre-limiter rack offline, measure its loudness and reconstructed peak, and use the available headroom before allowing a bounded amount of peak reduction. Quiet mixes can receive substantial clean gain; already hot mixes can be trimmed down.
 - **Deterministic Analysis**: Master Assistant and Reference Match use BS.1770-style K-weighted loudness, gated integration, stereo spectral energy, robust tonal profiles, and reconstructed true-peak analysis.
+
+## Fixed in 1.2.1
+
+- Both assistants keep their progress dialog open while processing the captured audio, then show the Apply/Cancel confirmation. Closing the progress dialog programmatically no longer cancels the finished proposal.
+- Cancellation interrupts analysis, including true-peak reconstruction and the offline preview, so closing the editor or unloading the plugin does not wait for the full analysis.
+- Session guards discard stale modal and worker callbacks; confirmation remains exclusive until Apply or Cancel. Dialog messages and progress values have explicit ownership.
+- Regression tests exercise both complete Apply workflows, cancellation, editor closure and processor teardown during analysis. See [the 1.2.1 release notes](docs/RELEASE_NOTES_1.2.1.md).
+
+## New in 1.2.0
+
+- Reference EQ fits the response of the actual 15 overlapping filters, separates tonal differences from playback level, and avoids chasing unsupported or near-silent frequency bands.
+- Both assistants calibrate loudness using an offline render of the existing modules. Peak reduction is bounded independently of the clean gain needed by a quiet premaster, with an automatic ceiling of -1 dBFS or lower.
+- Phase-matched multiband crossovers keep neutral settings flat in magnitude; stereo safety envelopes and Dynamic EQ transitions no longer depend on the DAW buffer size.
+- The maximizer uses an exact sliding minimum instead of scanning its full lookahead window for every oversampled sample. Its three mode characters, 4x oversampling and latency are preserved, with extra internal margin for output reconstruction.
+- Analysis runs in a background worker while the meters and editor remain responsive. The rack layout, module identities and saved parameter IDs are unchanged.
 
 ## Documentation
 
 - **User Manual**: See `user_manual.pdf` for the end-user manual included in the repository.
-- **Editable Manual Source**: The PDF is generated from `docs/user_manual.md`.
+- **Manual version**: The included PDF describes version 1.0.2. Its editable source is not included in this checkout; use this README and [the 1.2.0 release notes](docs/RELEASE_NOTES_1.2.0.md) for current DSP behavior.
 
 ## System Requirements
 
@@ -190,13 +205,15 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DOXYGEN_ENABLE_NATIVE_OPTIMIZATIONS=O
 
 #### DSP regression tests
 
-The optional test target checks Assistant parameter conservation and a full-rack render for peak headroom, crest-factor preservation, finite output, and stereo-image retention:
+The optional regression target checks exact limiter lookahead equivalence, flat crossover response at 44.1/48/96 kHz, variable blocks and float/double consistency, reference tonal-error reduction, level-independent EQ matching, quiet-source mastering, reconstructed peaks, crest preservation, and invalid/mono input:
 
 ```bash
 cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug -DOXYGEN_BUILD_TESTS=ON
 cmake --build build-tests --target oXygenDSPTests
 ctest --test-dir build-tests --output-on-failure
 ```
+
+For the isolated lookahead benchmark, run `build-tests/oXygenDSPTests_artefacts/Debug/oXygenDSPTests --benchmark` (use a Release build for representative timing).
 
 ## Usage
 

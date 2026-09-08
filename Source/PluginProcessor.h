@@ -72,14 +72,19 @@ public:
     void moveModuleDown(int index);
     const std::vector<juce::AudioProcessorGraph::Node::Ptr>& getModuleNodes() const { return moduleNodes; }
 
+    using AssistantCallback = std::function<void(bool, oxygen::MasteringParameters, juce::String)>;
+    void createAssistantSuggestionAsync(bool reference, AssistantCallback callback);
+    void cancelAssistantAnalysis();
     bool triggerMasterAssistant();
-    bool createMasterAssistantSuggestion(oxygen::MasteringParameters& params);
+    bool createMasterAssistantSuggestion(oxygen::MasteringParameters& params,
+        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {});
     bool applyMasterAssistantSuggestion(const oxygen::MasteringParameters& params);
     bool loadReferenceAudioFile(const juce::File& referenceFile, juce::String& errorMessage);
     void clearLoadedReferenceAudio();
     bool hasLoadedReferenceAudio() const;
     juce::String getLoadedReferenceName() const;
-    bool createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage);
+    bool createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
+        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {});
     void resetAssistantAnalysisCapture();
     bool hasAssistantCapturedSignal() const;
     void setGraphChangedCallback(std::function<void()> callback);
@@ -98,6 +103,7 @@ private:
     int assistantHistoryWritePosition = 0;
     int assistantHistoryNumValidSamples = 0;
     int assistantHistoryCapacity = 32768;
+    int assistantHistoryChannels = 2;
     float assistantCapturePeak = 0.0f;
     double assistantHistorySampleRate = 44100.0;
     juce::AudioBuffer<float> loadedReferenceAudioBuffer;
@@ -105,12 +111,14 @@ private:
     double loadedReferenceSampleRate = 44100.0;
     juce::String loadedReferenceFileName;
     std::function<void()> graphChangedCallback;
+    juce::ThreadPool assistantJobs { 1 };
+    std::shared_ptr<std::atomic<bool>> assistantCancellation;
 
     juce::StringArray getCurrentModuleOrder() const;
     void applyModuleOrder(const juce::StringArray& savedOrder);
     void notifyGraphChanged();
     void applyMasteringParameters(const oxygen::MasteringParameters& params);
-    juce::AudioBuffer<float> buildAssistantAnalysisBuffer();
+    juce::AudioBuffer<float> buildAssistantAnalysisBuffer(double* capturedSampleRate = nullptr);
 
     static constexpr double assistantAnalysisWindowSeconds = 60.0;
     static constexpr float assistantMinSignalDb = -55.0f;

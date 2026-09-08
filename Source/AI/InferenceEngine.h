@@ -3,6 +3,8 @@
 #include <JuceHeader.h>
 #include <array>
 #include <memory>
+#include <functional>
+#include <exception>
 #include <vector>
 
 // Forward declaration to avoid including heavy ONNX headers in header
@@ -104,9 +106,17 @@ namespace oxygen
         bool usedAnalysis = false;
     };
 
+    class AnalysisCancelled final : public std::exception
+    {
+    public:
+        const char* what() const noexcept override { return "Analysis cancelled"; }
+    };
+
     class InferenceEngine
     {
     public:
+        using CancellationCheck = std::function<bool()>;
+
         InferenceEngine();
         ~InferenceEngine();
 
@@ -117,11 +127,13 @@ namespace oxygen
         MasteringParameters predict(const juce::AudioBuffer<float>& recentAudio, double sampleRate);
         MasteringParameters predict(const juce::AudioBuffer<float>& recentAudio,
                                     double sampleRate,
-                                    const AssistantContext& context);
+                                    const AssistantContext& context,
+                                    const CancellationCheck& shouldCancel = {});
         MasteringParameters matchReference(const juce::AudioBuffer<float>& sourceAudio,
                                            double sourceSampleRate,
                                            const juce::AudioBuffer<float>& referenceAudio,
-                                           double referenceSampleRate);
+                                           double referenceSampleRate,
+                                           const CancellationCheck& shouldCancel = {});
 
         bool isModelLoaded() const { return modelLoaded; }
 

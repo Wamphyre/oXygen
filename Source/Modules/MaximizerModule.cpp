@@ -138,7 +138,7 @@ namespace oxygen
 
         const int bufferSize = oversampledLookaheadSamples + 1;
         delayBuffer.setSize(getTotalNumOutputChannels(), bufferSize);
-        gainReductionBuffer.assign((size_t) bufferSize, 1.0f);
+        gainReductionMinimum.prepare((size_t) bufferSize);
         previousDrivenSamples.assign((size_t) getTotalNumOutputChannels(), 0.0f);
 
         inputDriveSmoothed.reset(currentOversampledRate, parameterSmoothingMs * 0.001);
@@ -172,7 +172,7 @@ namespace oxygen
         if (delayBuffer.getNumChannels() != numChannels || delayBuffer.getNumSamples() != oversampledLookaheadSamples + 1)
         {
             delayBuffer.setSize(numChannels, oversampledLookaheadSamples + 1);
-            gainReductionBuffer.assign((size_t) (oversampledLookaheadSamples + 1), 1.0f);
+            gainReductionMinimum.prepare((size_t) (oversampledLookaheadSamples + 1));
             previousDrivenSamples.assign((size_t) numChannels, 0.0f);
             resetLimiterState();
         }
@@ -195,19 +195,28 @@ namespace oxygen
         const auto modeTuning = getModeTuning(lastModeIndex);
         const float effectiveRelease = juce::jmax(1.0f, lastRelease * modeTuning.releaseScale);
 
+        const auto clipScalesForDrive = [&](float drive)
+        {
+            const float driveDb = juce::jmax(0.0f, juce::Decibels::gainToDecibels(juce::jmax(drive, 1.0e-6f)));
+            const float headroom = juce::jlimit(0.35f, 2.6f,
+                computeHybridClipHeadroomDb(driveDb, effectiveRelease) + modeTuning.clipHeadroomOffsetDb);
+            return std::array<float, 2> { decibelsToGainSafe(headroom),
+                                         decibelsToGainSafe(headroom * modeTuning.clipOnsetFraction) };
+        };
+        const auto settledClipScales = clipScalesForDrive(inputDriveSmoothed.getTargetValue());
+
         for (int sample = 0; sample < oversampledSamples; ++sample)
         {
             float detectorPeak = 0.0f;
+            const bool driveIsSmoothing = inputDriveSmoothed.isSmoothing();
             const float inputDrive = inputDriveSmoothed.getNextValue();
-            const float ceilingGain = ceilingGainSmoothed.getNextValue();
-            const float driveDb = juce::jmax(0.0f,
-                                             juce::Decibels::gainToDecibels(juce::jmax(inputDrive, 1.0e-6f)));
-            const float hybridClipHeadroomDb = juce::jlimit(0.35f, 2.6f,
-                                                            computeHybridClipHeadroomDb(driveDb, effectiveRelease)
-                                                              + modeTuning.clipHeadroomOffsetDb);
-            const float hybridStageCeiling = ceilingGain * decibelsToGainSafe(hybridClipHeadroomDb);
-            const float hybridClipOnset = juce::jmin(hybridStageCeiling - 1.0e-6f,
-                                                     ceilingGain * decibelsToGainSafe(hybridClipHeadroomDb * modeTuning.clipOnsetFraction));
+            // Reserve 0.4 dB for reconstruction after the oversampling FIR.
+            // An oversampled sample ceiling alone can overshoot between output samples.
+            constexpr float reconstructionMargin = 0.954992586f;
+            const float ceilingGain = ceilingGainSmoothed.getNextValue() * reconstructionMargin;
+            const auto clipScales = driveIsSmoothing ? clipScalesForDrive(inputDrive) : settledClipScales;
+            const float hybridStageCeiling = ceilingGain * clipScales[0];
+            const float hybridClipOnset = juce::jmin(hybridStageCeiling - 1.0e-6f, ceilingGain * clipScales[1]);
 
             for (int channel = 0; channel < numChannels; ++channel)
             {
@@ -227,13 +236,10 @@ namespace oxygen
             const float targetGain = (detectorPeak > ceilingGain && detectorPeak > 0.0f)
                                    ? (ceilingGain / detectorPeak)
                                    : 1.0f;
-            gainReductionBuffer[(size_t) delayWritePosition] = juce::jlimit(0.0f, 1.0f, targetGain);
+            const float windowGain = gainReductionMinimum.push(juce::jlimit(0.0f, 1.0f, targetGain));
 
             const int readPosition = (delayWritePosition + 1) % delayBuffer.getNumSamples();
 
-            float windowGain = 1.0f;
-            for (const float bufferedGain : gainReductionBuffer)
-                windowGain = juce::jmin(windowGain, bufferedGain);
 
             if (windowGain < currentGain)
                 currentGain = windowGain;
@@ -304,7 +310,7 @@ namespace oxygen
     {
         oversampling.reset();
         delayBuffer.clear();
-        std::fill(gainReductionBuffer.begin(), gainReductionBuffer.end(), 1.0f);
+        gainReductionMinimum.reset();
         std::fill(previousDrivenSamples.begin(), previousDrivenSamples.end(), 0.0f);
         currentGain = 1.0f;
         delayWritePosition = 0;

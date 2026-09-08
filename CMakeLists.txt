@@ -5,7 +5,7 @@ if(APPLE)
     endif()
 endif()
 
-project(oXygen VERSION 1.1.1)
+project(oXygen VERSION 1.2.1)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(OXYGEN_ENABLE_NATIVE_OPTIMIZATIONS "Enable CPU-specific optimizations for local builds" OFF)
@@ -165,7 +165,7 @@ juce_generate_juce_header(oXygen)
 if(OXYGEN_BUILD_TESTS)
     enable_testing()
     juce_add_console_app(oXygenDSPTests PRODUCT_NAME "oXygen DSP Tests")
-    target_sources(oXygenDSPTests PRIVATE Tests/DspRegressionTests.cpp)
+    target_sources(oXygenDSPTests PRIVATE Tests/DspRegressionTests.cpp Tests/AssistantWorkflowTests.cpp)
     target_link_libraries(oXygenDSPTests
         PRIVATE
             oXygen
@@ -176,9 +176,11 @@ if(OXYGEN_BUILD_TESTS)
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags
     )
-    target_compile_definitions(oXygenDSPTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(oXygenDSPTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
     juce_generate_juce_header(oXygenDSPTests)
     add_test(NAME oXygenDSPRegression COMMAND oXygenDSPTests)
+    add_test(NAME oXygenAssistantWorkflow COMMAND oXygenDSPTests --workflow)
+    set_tests_properties(oXygenAssistantWorkflow PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Custom command to copy artifacts to releases folder after build

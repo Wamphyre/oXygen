@@ -62,7 +62,9 @@ namespace oxygen
                     destination[sample] = (float) source[sample];
             }
 
-            processBlock(doublePrecisionFallbackBuffer, midiMessages);
+            juce::AudioBuffer<float> activeBlock(doublePrecisionFallbackBuffer.getArrayOfWritePointers(),
+                                                 numChannels, numSamples);
+            processBlock(activeBlock, midiMessages);
 
             for (int channel = 0; channel < numChannels; ++channel)
             {

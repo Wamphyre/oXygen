@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include "../MasteringModule.h"
+#include "../DSP/SmoothedBiquad.h"
 #include <array>
 #include <limits>
 
@@ -28,9 +29,6 @@ namespace oxygen
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
 
     private:
-        using MonoFilter = juce::dsp::IIR::Filter<float>;
-        using Filter = juce::dsp::ProcessorDuplicator<MonoFilter, juce::dsp::IIR::Coefficients<float>>;
-
         struct BandRuntimeState
         {
             float thresholdDb = -24.0f;
@@ -41,18 +39,15 @@ namespace oxygen
             float currentGainReductionDb = 0.0f;
         };
 
-        std::array<std::unique_ptr<Filter>, NumBands> isolationFilters;
-        std::array<std::unique_ptr<Filter>, NumBands> dynamicFilters;
-        std::array<juce::AudioBuffer<float>, NumBands> bandBuffers;
-        juce::AudioBuffer<float> dryInputBuffer;
+        std::array<dsp::SmoothedBiquad<float>, NumBands> isolationFilters;
+        std::array<dsp::SmoothedBiquad<float>, NumBands> dynamicFilters;
+        int controlPosition = 0;
+        static constexpr int controlInterval = 32;
         std::array<BandRuntimeState, NumBands> runtimeStates;
-        std::array<float, NumBands> lastThresholds;
-        std::array<float, NumBands> lastRanges;
         std::array<float, NumBands> lastAppliedCuts;
         double lastSampleRate = 0.0;
 
         void updateFiltersAndParameters();
-        float analyseDynamicBand(const juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DynamicEqModule)
     };

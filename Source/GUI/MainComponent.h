@@ -15,7 +15,9 @@ public:
     {
         idle = 0,
         listeningMasterAssistant,
-        listeningReference
+        listeningReference,
+        analysing,
+        awaitingConfirmation
     };
 
     MainComponent(OxygenAudioProcessor& p);
@@ -66,6 +68,8 @@ private:
     std::optional<oxygen::MasteringParameters> pendingAssistantParameters;
     juce::String pendingAssistantWindowTitle;
     juce::Component::SafePointer<juce::AlertWindow> assistantListenWindow;
+    juce::Component::SafePointer<juce::AlertWindow> assistantApplyWindow;
+    uint64_t assistantUiGeneration = 0;
     std::unique_ptr<juce::FileChooser> referenceFileChooser;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)

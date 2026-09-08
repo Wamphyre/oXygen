@@ -41,6 +41,11 @@ detect_platform() {
 require_command cmake
 detect_platform
 
+# Reuse the existing generator and JUCE checkout for incremental builds.
+if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    CACHED_GENERATOR="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "${BUILD_DIR}/CMakeCache.txt")"
+    DEFAULT_GENERATOR="${CACHED_GENERATOR:-${DEFAULT_GENERATOR}}"
+fi
 GENERATOR="${CMAKE_GENERATOR:-${DEFAULT_GENERATOR}}"
 JOB_COUNT="${OXYGEN_BUILD_JOBS:-${JOB_COUNT}}"
 
@@ -48,8 +53,6 @@ echo "Configuring oXygen for ${PLATFORM_NAME}..."
 echo "Generator: ${GENERATOR}"
 echo "Parallel jobs: ${JOB_COUNT}"
 
-echo "Cleaning previous builds..."
-rm -rf "${BUILD_DIR}" "${RELEASES_DIR}"
 mkdir -p "${RELEASES_DIR}"
 
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release -G "${GENERATOR}"

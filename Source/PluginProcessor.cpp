@@ -1,3 +1,4 @@
+#include "AI/MasteringParameterApplier.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Modules/GainModule.h"
@@ -195,14 +196,12 @@ namespace
             return false;
         }
 
-        destinationBuffer.setSize(2, samplesToRead);
+        destinationBuffer.setSize(numChannels, samplesToRead);
         destinationBuffer.clear();
         destinationBuffer.copyFrom(0, 0, rawBuffer, 0, 0, samplesToRead);
 
         if (numChannels > 1)
             destinationBuffer.copyFrom(1, 0, rawBuffer, 1, 0, samplesToRead);
-        else
-            destinationBuffer.copyFrom(1, 0, rawBuffer, 0, 0, samplesToRead);
 
         return true;
     }
@@ -226,6 +225,8 @@ OxygenAudioProcessor::OxygenAudioProcessor()
 
 OxygenAudioProcessor::~OxygenAudioProcessor()
 {
+    cancelAssistantAnalysis();
+    assistantJobs.removeAllJobs(true, -1);
 }
 
 const juce::String OxygenAudioProcessor::getName() const
@@ -300,6 +301,7 @@ void OxygenAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
     {
         const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
         assistantHistorySampleRate = sampleRate;
+        assistantHistoryChannels = juce::jlimit(1, 2, getMainBusNumInputChannels());
         assistantHistoryCapacity = juce::jmax(4096, juce::roundToInt(assistantHistorySampleRate * assistantAnalysisWindowSeconds));
         assistantHistoryBuffer.setSize(2, assistantHistoryCapacity);
         assistantHistoryBuffer.clear();
@@ -503,6 +505,54 @@ void OxygenAudioProcessor::moveModuleDown(int index)
     }
 }
 
+void OxygenAudioProcessor::cancelAssistantAnalysis()
+{
+    if (assistantCancellation != nullptr)
+        assistantCancellation->store(true, std::memory_order_relaxed);
+    // Remove queued work without blocking the message thread. Running analysis
+    // observes the same token at bounded checkpoints and unwinds normally.
+    assistantJobs.removeAllJobs(true, 0);
+}
+
+void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, AssistantCallback callback)
+{
+    cancelAssistantAnalysis();
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    assistantCancellation = cancelled;
+    assistantJobs.addJob([this, reference, callback = std::move(callback), cancelled]
+    {
+        const oxygen::InferenceEngine::CancellationCheck shouldCancel = [cancelled]
+        {
+            return cancelled->load(std::memory_order_relaxed);
+        };
+        if (shouldCancel()) return;
+        oxygen::MasteringParameters params;
+        juce::String error;
+        bool success = false;
+        try
+        {
+            success = reference ? createReferenceMatchSuggestion(params, error, shouldCancel)
+                                : createMasterAssistantSuggestion(params, shouldCancel);
+        }
+        catch (const oxygen::AnalysisCancelled&)
+        {
+            return;
+        }
+        catch (const std::exception&)
+        {
+            error = "Unable to finish analysis. Try a shorter capture.";
+        }
+        if (shouldCancel()) return;
+        juce::MessageManager::callAsync([callback, success, params, error, cancelled]
+        {
+            // Cancellation can happen after completion was queued, including
+            // when the editor/processor closes or a new request replaces this one.
+            if (!cancelled->load(std::memory_order_relaxed))
+                callback(success, params, error);
+        });
+    });
+}
+
 bool OxygenAudioProcessor::triggerMasterAssistant()
 {
     oxygen::MasteringParameters params;
@@ -512,7 +562,8 @@ bool OxygenAudioProcessor::triggerMasterAssistant()
     return applyMasterAssistantSuggestion(params);
 }
 
-bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringParameters& params)
+bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringParameters& params,
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel)
 {
     const float minSignalGain = juce::Decibels::decibelsToGain(assistantMinSignalDb);
     float capturedPeak = 0.0f;
@@ -524,19 +575,23 @@ bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringPara
     if (capturedPeak < minSignalGain)
         return false;
 
-    auto analysisBuffer = buildAssistantAnalysisBuffer();
+    double capturedSampleRate = 44100.0;
+    auto analysisBuffer = buildAssistantAnalysisBuffer(&capturedSampleRate);
     if (analysisBuffer.getNumSamples() < 1024)
         return false;
 
     params = (inferenceEngine != nullptr)
-           ? inferenceEngine->predict(analysisBuffer, assistantHistorySampleRate)
+           ? inferenceEngine->predict(analysisBuffer, capturedSampleRate, {}, shouldCancel)
            : oxygen::MasteringParameters {};
 
-    return true;
+    return params.usedAnalysis;
 }
 
 bool OxygenAudioProcessor::applyMasterAssistantSuggestion(const oxygen::MasteringParameters& suggestion)
 {
+    if (!suggestion.usedAnalysis)
+        return false;
+
     applyMasteringParameters(suggestion);
 
     return true;
@@ -576,7 +631,8 @@ juce::String OxygenAudioProcessor::getLoadedReferenceName() const
     return loadedReferenceFileName;
 }
 
-bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage)
+bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel)
 {
     const float minSignalGain = juce::Decibels::decibelsToGain(assistantMinSignalDb);
     float capturedPeak = 0.0f;
@@ -605,7 +661,8 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
         referenceSampleRate = loadedReferenceSampleRate;
     }
 
-    auto sourceBuffer = buildAssistantAnalysisBuffer();
+    double capturedSampleRate = 44100.0;
+    auto sourceBuffer = buildAssistantAnalysisBuffer(&capturedSampleRate);
     if (sourceBuffer.getNumSamples() < 1024)
     {
         errorMessage = "Unable to capture enough mix audio for matching.";
@@ -613,102 +670,23 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
     }
 
     params = (inferenceEngine != nullptr)
-           ? inferenceEngine->matchReference(sourceBuffer, assistantHistorySampleRate,
-                                             referenceBuffer, referenceSampleRate)
+           ? inferenceEngine->matchReference(sourceBuffer, capturedSampleRate,
+                                             referenceBuffer, referenceSampleRate, shouldCancel)
            : oxygen::MasteringParameters {};
 
+    if (!params.usedAnalysis)
+    {
+        errorMessage = "The mix or reference does not contain enough valid audio.";
+        return false;
+    }
     return true;
 }
 
 void OxygenAudioProcessor::applyMasteringParameters(const oxygen::MasteringParameters& params)
 {
     for (auto& node : mainProcessorGraph->getNodes())
-    {
         if (auto* processor = node->getProcessor())
-        {
-            auto setParameter = [] (juce::AudioProcessorValueTreeState& apvts, const juce::String& id, float value)
-            {
-                if (auto* parameter = apvts.getParameter(id))
-                    parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
-            };
-
-            if (auto* eqModule = dynamic_cast<oxygen::EqualizerModule*>(processor))
-            {
-                for (auto* param : eqModule->getParameters())
-                {
-                    auto* parameterWithId = dynamic_cast<juce::AudioProcessorParameterWithID*>(param);
-                    auto* rangedParameter = dynamic_cast<juce::RangedAudioParameter*>(param);
-
-                    if (parameterWithId != nullptr && rangedParameter != nullptr)
-                        if (parameterWithId->paramID.startsWith("Gain"))
-                            rangedParameter->setValueNotifyingHost(rangedParameter->convertTo0to1(0.0f));
-                }
-
-                for (int band = 0; band < oxygen::MasteringParameters::eqBandCount; ++band)
-                    setParameter(eqModule->apvts, "Gain" + juce::String(band), params.eqBandGains[(size_t) band]);
-            }
-            else if (auto* dynamicEqModule = dynamic_cast<oxygen::DynamicEqModule*>(processor))
-            {
-                setParameter(dynamicEqModule->apvts, "LowThresh", params.dynamicEqThresholds[0]);
-                setParameter(dynamicEqModule->apvts, "LowRange", params.dynamicEqRanges[0]);
-                setParameter(dynamicEqModule->apvts, "LowMidThresh", params.dynamicEqThresholds[1]);
-                setParameter(dynamicEqModule->apvts, "LowMidRange", params.dynamicEqRanges[1]);
-                setParameter(dynamicEqModule->apvts, "HighMidThresh", params.dynamicEqThresholds[2]);
-                setParameter(dynamicEqModule->apvts, "HighMidRange", params.dynamicEqRanges[2]);
-                setParameter(dynamicEqModule->apvts, "HighThresh", params.dynamicEqThresholds[3]);
-                setParameter(dynamicEqModule->apvts, "HighRange", params.dynamicEqRanges[3]);
-            }
-            else if (auto* compModule = dynamic_cast<oxygen::MultibandCompressorModule*>(processor))
-            {
-                setParameter(compModule->apvts, "LowMidX", params.lowMidX);
-                setParameter(compModule->apvts, "MidHighX", params.midHighX);
-                setParameter(compModule->apvts, "HighX", params.highX);
-
-                setParameter(compModule->apvts, "LowThresh", params.lowThresh);
-                setParameter(compModule->apvts, "LowRatio", params.lowRatio);
-                setParameter(compModule->apvts, "LowAttack", params.lowAttack);
-                setParameter(compModule->apvts, "LowRelease", params.lowRelease);
-                setParameter(compModule->apvts, "LowGain", 0.0f);
-
-                setParameter(compModule->apvts, "LowMidThresh", params.lowMidThresh);
-                setParameter(compModule->apvts, "LowMidRatio", params.lowMidRatio);
-                setParameter(compModule->apvts, "LowMidAttack", params.lowMidAttack);
-                setParameter(compModule->apvts, "LowMidRelease", params.lowMidRelease);
-                setParameter(compModule->apvts, "LowMidGain", 0.0f);
-
-                setParameter(compModule->apvts, "HighMidThresh", params.highMidThresh);
-                setParameter(compModule->apvts, "HighMidRatio", params.highMidRatio);
-                setParameter(compModule->apvts, "HighMidAttack", params.highMidAttack);
-                setParameter(compModule->apvts, "HighMidRelease", params.highMidRelease);
-                setParameter(compModule->apvts, "HighMidGain", 0.0f);
-
-                setParameter(compModule->apvts, "HighThresh", params.highThresh);
-                setParameter(compModule->apvts, "HighRatio", params.highRatio);
-                setParameter(compModule->apvts, "HighAttack", params.highAttack);
-                setParameter(compModule->apvts, "HighRelease", params.highRelease);
-                setParameter(compModule->apvts, "HighGain", 0.0f);
-            }
-            else if (auto* imagerModule = dynamic_cast<oxygen::StereoImagerModule*>(processor))
-            {
-                setParameter(imagerModule->apvts, "LowWidth", params.lowWidth);
-                setParameter(imagerModule->apvts, "LowMidWidth", params.lowMidWidth);
-                setParameter(imagerModule->apvts, "HighMidWidth", params.highMidWidth);
-                setParameter(imagerModule->apvts, "HighWidth", params.highWidth);
-            }
-            else if (auto* gainModule = dynamic_cast<oxygen::GainModule*>(processor))
-            {
-                if (auto* gainParameter = dynamic_cast<juce::RangedAudioParameter*>(gainModule->getParameters()[0]))
-                    gainParameter->setValueNotifyingHost(gainParameter->convertTo0to1(params.outputGain));
-            }
-            else if (auto* maxModule = dynamic_cast<oxygen::MaximizerModule*>(processor))
-            {
-                setParameter(maxModule->apvts, "Threshold", params.maximizerThreshold);
-                setParameter(maxModule->apvts, "Ceiling", params.maximizerCeiling);
-                setParameter(maxModule->apvts, "Release", params.maximizerRelease);
-                setParameter(maxModule->apvts, "Mode", (float) params.maximizerMode);
-            }
-        }
-    }
+            oxygen::applyParametersToModule(processor, params);
 }
 
 bool OxygenAudioProcessor::hasEditor() const
@@ -876,19 +854,22 @@ void OxygenAudioProcessor::notifyGraphChanged()
         graphChangedCallback();
 }
 
-juce::AudioBuffer<float> OxygenAudioProcessor::buildAssistantAnalysisBuffer()
+juce::AudioBuffer<float> OxygenAudioProcessor::buildAssistantAnalysisBuffer(double* capturedSampleRate)
 {
     juce::AudioBuffer<float> analysisBuffer;
     const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
 
+    if (capturedSampleRate != nullptr)
+        *capturedSampleRate = assistantHistorySampleRate;
+
     if (assistantHistoryNumValidSamples <= 0)
         return analysisBuffer;
 
-    analysisBuffer.setSize(2, assistantHistoryNumValidSamples);
+    analysisBuffer.setSize(assistantHistoryChannels, assistantHistoryNumValidSamples);
     const int startPosition = (assistantHistoryWritePosition - assistantHistoryNumValidSamples + assistantHistoryCapacity)
                             % assistantHistoryCapacity;
 
-    for (int channel = 0; channel < 2; ++channel)
+    for (int channel = 0; channel < assistantHistoryChannels; ++channel)
     {
         if (startPosition + assistantHistoryNumValidSamples <= assistantHistoryCapacity)
         {

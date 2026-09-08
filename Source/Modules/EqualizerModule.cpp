@@ -111,8 +111,8 @@ namespace oxygen
                 const float q = BandQValues[(size_t) i];
                 const float safeFreq = juce::jlimit(20.0f, maxFreq, Frequencies[i]);
 
-                auto coeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(currentSampleRate, safeFreq, q, gain);
-                *filters[i]->state = *coeffs;
+                auto coeffs = juce::dsp::IIR::ArrayCoefficients<float>::makePeakFilter(currentSampleRate, safeFreq, q, gain);
+                *filters[i]->state = coeffs;
             }
         }
 

@@ -27,6 +27,12 @@ namespace
             setSize(dialogTextWidth, dialogTextHeight);
         }
 
+        void setText(juce::String messageText)
+        {
+            text = std::move(messageText);
+            repaint();
+        }
+
         void paint(juce::Graphics& g) override
         {
             juce::AttributedString attributedText;
@@ -63,10 +69,23 @@ namespace
         return text.substring(0, headLength) + "..." + text.substring(text.length() - tailLength);
     }
 
-    std::unique_ptr<juce::Component> createDialogMessageComponent(const juce::String& text)
+    class AssistantDialog final : public juce::AlertWindow
     {
-        return std::make_unique<DialogMessageComponent>(text);
-    }
+    public:
+        AssistantDialog(const juce::String& title, const juce::String& text,
+                        juce::MessageBoxIconType icon)
+            : juce::AlertWindow(title, {}, icon), message(text)
+        {
+            addCustomComponent(&message);
+        }
+
+        ~AssistantDialog() override { removeCustomComponent(0); }
+
+        DialogMessageComponent message;
+        // The modal may outlive the editor until its dismissal callback runs.
+        double progress = 0.0;
+    };
+
 }
 
 MainComponent::MainComponent(OxygenAudioProcessor& p)
@@ -149,14 +168,18 @@ void MainComponent::timerCallback()
     outputMeterL.setLevel(audioProcessor.getOutputLevel(0));
     outputMeterR.setLevel(audioProcessor.getOutputLevel(1));
 
-    if (assistantUiState != AssistantUiState::idle)
+    if (assistantUiState == AssistantUiState::listeningMasterAssistant
+        || assistantUiState == AssistantUiState::listeningReference)
     {
         const auto nowMs = juce::Time::getMillisecondCounterHiRes();
         const auto elapsedMs = nowMs - assistantListenStartMs;
         assistantListenProgress = juce::jlimit(0.0, 1.0, elapsedMs / assistantListenDurationMs);
 
-        if (assistantListenWindow != nullptr)
-            assistantListenWindow->repaint();
+        if (auto* window = dynamic_cast<AssistantDialog*>(assistantListenWindow.getComponent()))
+        {
+            window->progress = assistantListenProgress;
+            window->repaint();
+        }
 
         if (assistantListenProgress >= 1.0)
             completeAssistantListening();
@@ -342,7 +365,11 @@ void MainComponent::startReferenceWorkflow()
 
 void MainComponent::cancelAssistantListening()
 {
-    const auto wasReferenceWorkflow = (assistantUiState == AssistantUiState::listeningReference);
+    ++assistantUiGeneration;
+    audioProcessor.cancelAssistantAnalysis();
+    if (auto* window = assistantApplyWindow.getComponent())
+        window->exitModalState(0);
+    assistantApplyWindow = nullptr;
     assistantUiState = AssistantUiState::idle;
     assistantListenProgress = 0.0;
     assistantListenStartMs = 0.0;
@@ -353,29 +380,21 @@ void MainComponent::cancelAssistantListening()
         referenceButton->setButtonText("REFERENCE");
     pendingAssistantParameters.reset();
     pendingAssistantWindowTitle.clear();
-    if (wasReferenceWorkflow)
-        audioProcessor.clearLoadedReferenceAudio();
+    audioProcessor.clearLoadedReferenceAudio();
 
     closeAssistantListenWindow();
 }
 
 void MainComponent::completeAssistantListening()
 {
-    if (assistantUiState == AssistantUiState::idle)
+    if (assistantUiState != AssistantUiState::listeningMasterAssistant
+        && assistantUiState != AssistantUiState::listeningReference)
         return;
 
     const auto completedState = assistantUiState;
-    assistantUiState = AssistantUiState::idle;
-    setAssistantButtonsEnabled(true);
-    if (masterAssistButton != nullptr)
-        masterAssistButton->setButtonText("MASTER ASSIST");
-    if (referenceButton != nullptr)
-        referenceButton->setButtonText("REFERENCE");
-
-    closeAssistantListenWindow();
-
     if (!audioProcessor.hasAssistantCapturedSignal())
     {
+        cancelAssistantListening();
         juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                                                completedState == AssistantUiState::listeningReference
                                                    ? "Reference Match"
@@ -387,40 +406,54 @@ void MainComponent::completeAssistantListening()
         return;
     }
 
-    oxygen::MasteringParameters suggestion;
-    juce::String errorMessage;
-    const bool suggestionCreated = (completedState == AssistantUiState::listeningReference)
-        ? audioProcessor.createReferenceMatchSuggestion(suggestion, errorMessage)
-        : audioProcessor.createMasterAssistantSuggestion(suggestion);
-
-    if (!suggestionCreated)
+    assistantUiState = AssistantUiState::analysing;
+    assistantListenProgress = -1.0; // Indeterminate while the captured audio is analysed.
+    if (auto* window = dynamic_cast<AssistantDialog*>(assistantListenWindow.getComponent()))
     {
-        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                                               completedState == AssistantUiState::listeningReference
-                                                   ? "Reference Match"
-                                                   : "Master Assistant",
-                                               completedState == AssistantUiState::listeningReference
-                                                   ? errorMessage
-                                                   : "Unable to build the mastering suggestion.\n"
-                                                     "Try listening again with a stronger signal.");
-        if (completedState == AssistantUiState::listeningReference)
-            audioProcessor.clearLoadedReferenceAudio();
-        return;
+        window->progress = assistantListenProgress;
+        window->message.setText("Listening complete.\nAnalyzing audio and preparing your master...\nPlease wait for the Apply confirmation.");
+        window->repaint();
     }
-
-    pendingAssistantParameters = suggestion;
-    pendingAssistantWindowTitle = (completedState == AssistantUiState::listeningReference)
-        ? "Reference Match"
-        : "Master Assistant";
-
-    showAssistantApplyConfirmation(pendingAssistantWindowTitle,
-                                   completedState == AssistantUiState::listeningReference
-                                       ? "Reference analysis complete.\n"
-                                         "Apply the matched settings from \""
-                                           + shortenForDialog(audioProcessor.getLoadedReferenceName(), 28)
-                                           + "\"?"
-                                       : "Analysis complete.\n"
-                                         "Apply the recommended mastering settings to the modules?");
+    setAssistantButtonsEnabled(false);
+    if (masterAssistButton != nullptr)
+        masterAssistButton->setButtonText(completedState == AssistantUiState::listeningMasterAssistant
+                                             ? "ANALYSING..." : "MASTER ASSIST");
+    if (referenceButton != nullptr)
+        referenceButton->setButtonText(completedState == AssistantUiState::listeningReference
+                                          ? "ANALYSING..." : "REFERENCE");
+    const bool reference = completedState == AssistantUiState::listeningReference;
+    const auto referenceName = audioProcessor.getLoadedReferenceName();
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    const auto generation = assistantUiGeneration;
+    audioProcessor.createAssistantSuggestionAsync(reference,
+        [safeThis, reference, referenceName, generation](bool success, oxygen::MasteringParameters suggestion, juce::String error)
+        {
+            if (safeThis == nullptr || safeThis->assistantUiGeneration != generation
+                || safeThis->assistantUiState != AssistantUiState::analysing)
+                return;
+            safeThis->closeAssistantListenWindow();
+            safeThis->assistantUiState = AssistantUiState::awaitingConfirmation;
+            if (safeThis->masterAssistButton != nullptr)
+                safeThis->masterAssistButton->setButtonText("MASTER ASSIST");
+            if (safeThis->referenceButton != nullptr)
+                safeThis->referenceButton->setButtonText("REFERENCE");
+            const juce::String title = reference ? "Reference Match" : "Master Assistant";
+            if (!success)
+            {
+                safeThis->assistantUiState = AssistantUiState::idle;
+                safeThis->setAssistantButtonsEnabled(true);
+                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, title,
+                    error.isNotEmpty() ? error : "Unable to build the mastering suggestion.\nTry listening again with a stronger signal.");
+                if (reference) safeThis->audioProcessor.clearLoadedReferenceAudio();
+                return;
+            }
+            safeThis->pendingAssistantParameters = suggestion;
+            safeThis->pendingAssistantWindowTitle = title;
+            safeThis->showAssistantApplyConfirmation(title,
+                reference ? "Reference analysis complete.\nApply the matched settings from \""
+                            + shortenForDialog(referenceName, 28) + "\"?"
+                          : "Analysis complete.\nApply the recommended mastering settings to the modules?");
+        });
 }
 
 void MainComponent::showAssistantApplyConfirmation(const juce::String& windowTitle,
@@ -429,21 +462,24 @@ void MainComponent::showAssistantApplyConfirmation(const juce::String& windowTit
     if (!pendingAssistantParameters.has_value())
         return;
 
-    auto* confirmationWindow = new juce::AlertWindow(windowTitle,
-                                                     {},
-                                                     juce::AlertWindow::QuestionIcon);
-    confirmationWindow->addCustomComponent(createDialogMessageComponent(messageText).release());
+    auto* confirmationWindow = new AssistantDialog(windowTitle, messageText, juce::AlertWindow::QuestionIcon);
     confirmationWindow->addButton("Apply", 1);
     confirmationWindow->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     confirmationWindow->setAlwaysOnTop(true);
     confirmationWindow->centreAroundComponent(this, 450, 220);
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
+    assistantApplyWindow = confirmationWindow;
+    const auto generation = assistantUiGeneration;
     confirmationWindow->enterModalState(true,
-                                        juce::ModalCallbackFunction::create([safeThis](int result)
+                                        juce::ModalCallbackFunction::create([safeThis, generation](int result)
                                         {
-                                            if (safeThis == nullptr)
+                                            if (safeThis == nullptr || safeThis->assistantUiGeneration != generation)
                                                 return;
+
+                                            safeThis->assistantApplyWindow = nullptr;
+                                            safeThis->assistantUiState = AssistantUiState::idle;
+                                            safeThis->setAssistantButtonsEnabled(true);
 
                                             if (result == 1 && safeThis->pendingAssistantParameters.has_value())
                                             {
@@ -479,6 +515,7 @@ void MainComponent::beginListeningSession(AssistantUiState state,
 {
     closeAssistantListenWindow();
 
+    ++assistantUiGeneration;
     audioProcessor.resetAssistantAnalysisCapture();
     assistantUiState = state;
     assistantListenProgress = 0.0;
@@ -494,20 +531,18 @@ void MainComponent::beginListeningSession(AssistantUiState state,
                                            : "REFERENCE");
     setAssistantButtonsEnabled(false);
 
-    auto* listenWindow = new juce::AlertWindow(windowTitle,
-                                               {},
-                                               juce::AlertWindow::NoIcon);
-    listenWindow->addCustomComponent(createDialogMessageComponent(windowMessage).release());
-    listenWindow->addProgressBarComponent(assistantListenProgress);
+    auto* listenWindow = new AssistantDialog(windowTitle, windowMessage, juce::AlertWindow::NoIcon);
+    listenWindow->addProgressBarComponent(listenWindow->progress);
     listenWindow->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     listenWindow->setAlwaysOnTop(true);
     listenWindow->centreAroundComponent(this, 460, 245);
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
+    const auto generation = assistantUiGeneration;
     listenWindow->enterModalState(true,
-                                  juce::ModalCallbackFunction::create([safeThis](int result)
+                                  juce::ModalCallbackFunction::create([safeThis, generation](int result)
                                   {
-                                      if (safeThis == nullptr)
+                                      if (safeThis == nullptr || safeThis->assistantUiGeneration != generation)
                                           return;
 
                                       if (safeThis->assistantUiState != AssistantUiState::idle && result == 0)
@@ -526,7 +561,7 @@ void MainComponent::closeAssistantListenWindow()
         return;
 
     if (listenWindow->isCurrentlyModal())
-        listenWindow->exitModalState(0);
+        listenWindow->exitModalState(1); // Programmatic completion is not Cancel.
     else
         delete listenWindow;
 }

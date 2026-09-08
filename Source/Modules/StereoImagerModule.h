@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include "../MasteringModule.h"
+#include "../DSP/FourBandCrossover.h"
 
 namespace oxygen
 {
@@ -24,12 +25,9 @@ namespace oxygen
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
 
     private:
-        using Filter = juce::dsp::LinkwitzRileyFilter<float>;
 
         // Crossovers (same structure as Multiband Compressor)
-        Filter crossoverLowMid;
-        Filter crossoverMidHigh;
-        Filter crossoverHigh;
+        dsp::FourBandCrossover<float> crossover;
 
         // Temporary buffers for bands
         juce::AudioBuffer<float> bufferLow;
@@ -38,7 +36,16 @@ namespace oxygen
         juce::AudioBuffer<float> bufferHigh;
 
         void updateParameters();
-        void processBand(juce::AudioBuffer<float>& bandBuffer, float width);
+        struct WidthState
+        {
+            double l2 = 0.0, r2 = 0.0, lr = 0.0, mid2 = 0.0, side2 = 0.0;
+            float sideGain = 1.0f, midGain = 1.0f;
+        };
+        std::array<WidthState, 4> widthStates;
+        double detectorCoefficient = 0.0;
+        float gainCoefficient = 0.0f;
+        void processBand(juce::AudioBuffer<float>& bandBuffer, float width,
+                         WidthState& state, int numSamples);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StereoImagerModule)
     };

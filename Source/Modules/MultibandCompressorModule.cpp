@@ -48,9 +48,6 @@ namespace oxygen
         : MasteringModule("Multiband Comp"),
           apvts(*this, nullptr, "Parameters", createParameterLayout())
     {
-        crossoverLowMid.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
-        crossoverMidHigh.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
-        crossoverHigh.setType(juce::dsp::LinkwitzRileyFilter<float>::Type::lowpass);
 
         for (auto& params : lastBandParams)
             params = { std::numeric_limits<float>::quiet_NaN(),
@@ -109,12 +106,7 @@ namespace oxygen
         spec.maximumBlockSize = samplesPerBlock;
         spec.numChannels = getTotalNumOutputChannels();
 
-        crossoverLowMid.reset();
-        crossoverMidHigh.reset();
-        crossoverHigh.reset();
-        crossoverLowMid.prepare(spec);
-        crossoverMidHigh.prepare(spec);
-        crossoverHigh.prepare(spec);
+        crossover.prepare(spec);
 
         // Prepare buffers
         bufferLow.setSize(spec.numChannels, samplesPerBlock);
@@ -164,32 +156,20 @@ namespace oxygen
 
             for (int i = 0; i < numSamples; ++i)
             {
-                float input = inData[i];
-                float lowPath = 0.0f, highPath = 0.0f;
-                float low = 0.0f, lowMid = 0.0f;
-                float highMid = 0.0f, high = 0.0f;
-
-                // Split 1: MidHigh Crossover (Splits into LowPath and HighPath)
-                crossoverMidHigh.processSample(ch, input, lowPath, highPath);
-
-                // Split LowPath at LowMid Crossover
-                crossoverLowMid.processSample(ch, lowPath, low, lowMid);
-
-                // Split HighPath at High Crossover
-                crossoverHigh.processSample(ch, highPath, highMid, high);
-
-                lowData[i] = low;
-                lowMidData[i] = lowMid;
-                highMidData[i] = highMid;
-                highData[i] = high;
+                std::array<float, 4> bands {};
+                crossover.processSample(ch, inData[i], bands);
+                lowData[i] = bands[0];
+                lowMidData[i] = bands[1];
+                highMidData[i] = bands[2];
+                highData[i] = bands[3];
             }
         }
 
         // Stereo-linked dynamics keeps the stereo image stable on asymmetric material.
-        processStereoLinkedBand(bufferLow, bandRuntimeStates[0]);
-        processStereoLinkedBand(bufferLowMid, bandRuntimeStates[1]);
-        processStereoLinkedBand(bufferHighMid, bandRuntimeStates[2]);
-        processStereoLinkedBand(bufferHigh, bandRuntimeStates[3]);
+        processStereoLinkedBand(bufferLow, bandRuntimeStates[0], numSamples);
+        processStereoLinkedBand(bufferLowMid, bandRuntimeStates[1], numSamples);
+        processStereoLinkedBand(bufferHighMid, bandRuntimeStates[2], numSamples);
+        processStereoLinkedBand(bufferHigh, bandRuntimeStates[3], numSamples);
 
         // Apply Gains and Sum back to Output
         // Note: dsp::Compressor doesn't apply makeup gain automatically in this version?
@@ -229,23 +209,7 @@ namespace oxygen
                                                    apvts.getRawParameterValue("MidHighX")->load(),
                                                    apvts.getRawParameterValue("HighX")->load());
 
-        if (std::abs(crossovers.lowMid - lastLowMidX) > 0.001f)
-        {
-            crossoverLowMid.setCutoffFrequency(crossovers.lowMid);
-            lastLowMidX = crossovers.lowMid;
-        }
-
-        if (std::abs(crossovers.midHigh - lastMidHighX) > 0.001f)
-        {
-            crossoverMidHigh.setCutoffFrequency(crossovers.midHigh);
-            lastMidHighX = crossovers.midHigh;
-        }
-
-        if (std::abs(crossovers.high - lastHighX) > 0.001f)
-        {
-            crossoverHigh.setCutoffFrequency(crossovers.high);
-            lastHighX = crossovers.high;
-        }
+        crossover.setCrossovers(crossovers.lowMid, crossovers.midHigh, crossovers.high);
 
         const bool sampleRateChanged = std::abs(sampleRate - lastSampleRate) > 1.0e-6;
         const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
@@ -275,10 +239,9 @@ namespace oxygen
         lastSampleRate = sampleRate;
     }
 
-    void MultibandCompressorModule::processStereoLinkedBand(juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state)
+    void MultibandCompressorModule::processStereoLinkedBand(juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state, int numSamples)
     {
         const int numChannels = bandBuffer.getNumChannels();
-        const int numSamples = bandBuffer.getNumSamples();
         if (numChannels == 0 || numSamples == 0)
             return;
 
