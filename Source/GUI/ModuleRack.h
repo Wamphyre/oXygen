@@ -21,6 +21,8 @@ private:
     // Inner component to hold the stack of editors
     std::unique_ptr<juce::Component> contentComponent;
     juce::OwnedArray<oxygen::ModuleWrapper> moduleWrappers;
+    juce::ComboBox addModule;
+    juce::String insertedName;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ModuleRack)
 };

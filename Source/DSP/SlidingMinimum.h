@@ -16,19 +16,26 @@ namespace oxygen::dsp
             reset();
         }
 
-        void reset() { head = count = 0; position = 0; }
+        void reset() { head = tail = count = 0; position = 0; }
 
         float push(float value)
         {
             const auto capacity = entries.size();
-            while (count > 0 && position - entries[head].position >= capacity)
+            if (count > 0 && position - entries[head].position >= capacity)
             {
-                head = (head + 1) % capacity;
+                head = head + 1 == capacity ? 0 : head + 1;
                 --count;
             }
-            while (count > 0 && entries[(head + count - 1) % capacity].value >= value)
+            while (count > 0)
+            {
+                const auto last = tail == 0 ? capacity - 1 : tail - 1;
+                if (entries[last].value < value)
+                    break;
+                tail = last;
                 --count;
-            entries[(head + count) % capacity] = { value, position++ };
+            }
+            entries[tail] = { value, position++ };
+            tail = tail + 1 == capacity ? 0 : tail + 1;
             ++count;
             return entries[head].value;
         }
@@ -36,7 +43,7 @@ namespace oxygen::dsp
     private:
         struct Entry { float value; uint64_t position; };
         std::vector<Entry> entries;
-        size_t head = 0, count = 0;
+        size_t head = 0, tail = 0, count = 0;
         uint64_t position = 0;
     };
 }

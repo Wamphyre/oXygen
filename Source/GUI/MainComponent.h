@@ -14,6 +14,8 @@ public:
     enum class AssistantUiState
     {
         idle = 0,
+        choosingReference,
+        loadingReference,
         listeningMasterAssistant,
         listeningReference,
         analysing,
@@ -35,6 +37,7 @@ public:
     juce::String formatLevelText(float level) const;
     void startAssistantListening();
     void startReferenceWorkflow();
+    void startReferenceListening(const juce::File& file);
     void cancelAssistantListening();
     void completeAssistantListening();
     void showAssistantApplyConfirmation(const juce::String& windowTitle,
@@ -47,6 +50,7 @@ public:
                                const juce::String& windowMessage);
     
 private:
+    void showProgressWindow(juce::AlertWindow*, int height);
     OxygenAudioProcessor& audioProcessor;
     
     oxygen::SpectrumAnalyzer spectrumAnalyzer;
@@ -63,8 +67,6 @@ private:
     std::unique_ptr<juce::DrawableButton> masterAssistButton;
     AssistantUiState assistantUiState = AssistantUiState::idle;
     double assistantListenProgress = 0.0;
-    double assistantListenStartMs = 0.0;
-    double assistantListenDurationMs = 60000.0;
     std::optional<oxygen::MasteringParameters> pendingAssistantParameters;
     juce::String pendingAssistantWindowTitle;
     juce::Component::SafePointer<juce::AlertWindow> assistantListenWindow;

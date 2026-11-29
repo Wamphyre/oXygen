@@ -1,4 +1,14 @@
 #include "AI/MasteringParameterApplier.h"
+#include "AI/ReferenceAudio.h"
+#include "Modules/ModuleCatalogue.h"
+#include "Modules/ExciterModule.h"
+#include "Modules/MasterRebalanceModule.h"
+#include "Modules/OptionalModule.h"
+#include "Modules/SpectralModules.h"
+#include "Modules/VintageModules.h"
+#include "Modules/StemEqModule.h"
+#include "Modules/UnlimiterModule.h"
+#include "RackParameter.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Modules/GainModule.h"
@@ -8,7 +18,9 @@
 #include "Modules/MaximizerModule.h"
 #include "Modules/StereoImagerModule.h"
 #include <algorithm>
+#include <type_traits>
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -16,7 +28,6 @@ namespace
     constexpr auto moduleOrderStateType = "MODULE_ORDER";
     constexpr auto moduleStatesType = "MODULE_STATES";
     constexpr auto moduleStateType = "MODULE";
-    constexpr double referenceAnalysisWindowSeconds = 60.0;
 
     void storeParameters(juce::ValueTree& moduleState, juce::AudioProcessor& processor)
     {
@@ -33,8 +44,13 @@ namespace
         {
             if (auto* parameterWithId = dynamic_cast<juce::AudioProcessorParameterWithID*>(parameter))
             {
-                if (moduleState.hasProperty(parameterWithId->paramID))
-                    parameterWithId->setValueNotifyingHost((float) moduleState.getProperty(parameterWithId->paramID));
+                // Pre-control Maximizer sessions always used the full soft clip stage.
+                const bool legacyClip = parameterWithId->paramID == "SoftClip"
+                                     && dynamic_cast<oxygen::MaximizerModule*>(&processor) != nullptr;
+                const bool classicDynamicEq = parameterWithId->paramID == "Response"
+                                           && dynamic_cast<oxygen::DynamicEqModule*>(&processor) != nullptr;
+                const float fallback = (legacyClip || classicDynamicEq) ? 1.0f : parameterWithId->getDefaultValue();
+                parameterWithId->setValueNotifyingHost((float) moduleState.getProperty(parameterWithId->paramID, fallback));
             }
         }
     }
@@ -56,155 +72,52 @@ namespace
     }
 
     template <typename SampleType>
-    void writeAssistantHistory(juce::AudioBuffer<float>& assistantHistoryBuffer,
-                               juce::SpinLock& assistantHistoryLock,
-                               int& assistantHistoryWritePosition,
-                               int& assistantHistoryNumValidSamples,
-                               int assistantHistoryCapacity,
-                               float& assistantCapturePeak,
-                               const juce::AudioBuffer<SampleType>& buffer)
+    void writeAssistantHistory(juce::AudioBuffer<float>& history, juce::SpinLock& lock,
+                               int& writePosition, int& validFrames, int& signalFramesLeft,
+                               const juce::AudioBuffer<SampleType>& input, float peak, float gate)
     {
-        if (buffer.getNumChannels() == 0)
+        const juce::SpinLock::ScopedTryLockType guard(lock);
+        const int frames = input.getNumSamples();
+        if (!guard.isLocked() || frames == 0 || input.getNumChannels() == 0)
+            return;
+        const int capacity = history.getNumSamples();
+        if (capacity == 0)
             return;
 
-        const juce::SpinLock::ScopedTryLockType historyLock(assistantHistoryLock);
-        if (!historyLock.isLocked())
+        const auto* left = input.getReadPointer(0);
+        const auto* right = input.getReadPointer(juce::jmin(1, input.getNumChannels() - 1));
+        const auto audible = [&](int n) { return std::abs(left[n]) >= gate || std::abs(right[n]) >= gate; };
+        // Retain the complete first audible callback, including its quiet
+        // attack, so a captured excerpt keeps its original loudness-window alignment.
+        const int first = juce::jmax(0, frames - capacity);
+        signalFramesLeft = juce::jmax(0, signalFramesLeft - (frames - first));
+        if (peak >= gate)
+        {
+            int last = frames - 1;
+            while (last >= first && !audible(last)) --last;
+            if (last >= first)
+                signalFramesLeft = capacity - (frames - 1 - last);
+        }
+        if (signalFramesLeft == 0)
+        {
+            // No above-gate sample remains anywhere in the rolling window.
+            validFrames = writePosition = 0;
             return;
-
-        const auto* left = buffer.getReadPointer(0);
-        const auto* right = (buffer.getNumChannels() > 1) ? buffer.getReadPointer(1) : left;
-
-        for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
-        {
-            const float storedL = (float) left[sample];
-            const float storedR = (float) right[sample];
-
-            assistantHistoryBuffer.setSample(0, assistantHistoryWritePosition, storedL);
-            assistantHistoryBuffer.setSample(1, assistantHistoryWritePosition, storedR);
-            assistantCapturePeak = juce::jmax(assistantCapturePeak, std::abs(storedL), std::abs(storedR));
-            assistantHistoryWritePosition = (assistantHistoryWritePosition + 1) % assistantHistoryCapacity;
-            assistantHistoryNumValidSamples = juce::jmin(assistantHistoryNumValidSamples + 1,
-                                                         assistantHistoryCapacity);
         }
+
+        const int count = frames - first;
+        const int head = juce::jmin(count, capacity - writePosition);
+        for (int ch = 0; ch < history.getNumChannels(); ++ch)
+        {
+            const auto* src = (ch == 0 ? left : right) + first;
+            auto* dest = history.getWritePointer(ch);
+            std::copy_n(src, head, dest + writePosition);
+            std::copy_n(src + head, count - head, dest);
+        }
+        writePosition = (writePosition + count) % capacity;
+        validFrames = juce::jmin(capacity, validFrames + count);
     }
 
-    bool isSupportedReferenceFile(const juce::File& file)
-    {
-        return file.existsAsFile() && file.hasFileExtension("wav;flac");
-    }
-
-    int64_t findRepresentativeExcerptStart(juce::AudioFormatReader& reader, int64_t excerptLengthSamples)
-    {
-        if (reader.lengthInSamples <= excerptLengthSamples)
-            return 0;
-
-        const int numChannels = juce::jlimit(1, 2, (int) reader.numChannels);
-        const int64_t scanBlockSize = juce::jmax<int64_t>(1, (int64_t) std::llround(reader.sampleRate));
-        const int64_t windowBlocks = juce::jmax<int64_t>(1, (excerptLengthSamples + scanBlockSize - 1) / scanBlockSize);
-        const int64_t numBlocks = (reader.lengthInSamples + scanBlockSize - 1) / scanBlockSize;
-
-        juce::AudioBuffer<float> scanBuffer(numChannels, (int) scanBlockSize);
-        std::vector<double> blockMeanSquares;
-        blockMeanSquares.reserve((size_t) numBlocks);
-
-        for (int64_t blockIndex = 0; blockIndex < numBlocks; ++blockIndex)
-        {
-            const int64_t startSample = blockIndex * scanBlockSize;
-            const int samplesToRead = (int) juce::jmin<int64_t>(scanBlockSize, reader.lengthInSamples - startSample);
-            scanBuffer.clear();
-
-            if (!reader.read(&scanBuffer, 0, samplesToRead, startSample, true, true))
-            {
-                blockMeanSquares.push_back(0.0);
-                continue;
-            }
-
-            double sumSquares = 0.0;
-            for (int channel = 0; channel < numChannels; ++channel)
-            {
-                const auto* channelData = scanBuffer.getReadPointer(channel);
-                for (int sample = 0; sample < samplesToRead; ++sample)
-                    sumSquares += (double) channelData[sample] * channelData[sample];
-            }
-
-            const double normalization = (double) juce::jmax(1, samplesToRead * numChannels);
-            blockMeanSquares.push_back(sumSquares / normalization);
-        }
-
-        double currentWindowEnergy = 0.0;
-        double bestWindowEnergy = -1.0;
-        int64_t bestWindowStartBlock = 0;
-
-        for (size_t blockIndex = 0; blockIndex < blockMeanSquares.size(); ++blockIndex)
-        {
-            currentWindowEnergy += blockMeanSquares[blockIndex];
-            if (blockIndex >= (size_t) windowBlocks)
-                currentWindowEnergy -= blockMeanSquares[blockIndex - (size_t) windowBlocks];
-
-            if (blockIndex + 1 >= (size_t) windowBlocks && currentWindowEnergy > bestWindowEnergy)
-            {
-                bestWindowEnergy = currentWindowEnergy;
-                bestWindowStartBlock = (int64_t) blockIndex + 1 - windowBlocks;
-            }
-        }
-
-        return juce::jlimit<int64_t>(0, juce::jmax<int64_t>(0, reader.lengthInSamples - excerptLengthSamples),
-                                     bestWindowStartBlock * scanBlockSize);
-    }
-
-    bool loadReferenceAudioExcerpt(const juce::File& file,
-                                   juce::AudioBuffer<float>& destinationBuffer,
-                                   double& destinationSampleRate,
-                                   juce::String& errorMessage)
-    {
-        if (!isSupportedReferenceFile(file))
-        {
-            errorMessage = "Only WAV and FLAC reference files are supported.";
-            return false;
-        }
-
-        juce::AudioFormatManager formatManager;
-        formatManager.registerFormat(new juce::WavAudioFormat(), true);
-        formatManager.registerFormat(new juce::FlacAudioFormat(), true);
-
-        std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
-        if (reader == nullptr)
-        {
-            errorMessage = "Unable to open the selected reference file.";
-            return false;
-        }
-
-        const int numChannels = juce::jlimit(1, 2, (int) reader->numChannels);
-        if (numChannels <= 0 || reader->lengthInSamples <= 0)
-        {
-            errorMessage = "The selected reference file does not contain readable audio.";
-            return false;
-        }
-
-        destinationSampleRate = reader->sampleRate;
-        const juce::int64 requestedExcerptSamples = (juce::int64) std::llround(destinationSampleRate * referenceAnalysisWindowSeconds);
-        const juce::int64 maxExcerptSamples = std::max<juce::int64>(1024, requestedExcerptSamples);
-        const juce::int64 excerptLengthSamples = std::min<juce::int64>(reader->lengthInSamples, maxExcerptSamples);
-        const juce::int64 excerptStartSample = findRepresentativeExcerptStart(*reader, excerptLengthSamples);
-        const int samplesToRead = (int) excerptLengthSamples;
-
-        juce::AudioBuffer<float> rawBuffer(numChannels, samplesToRead);
-        rawBuffer.clear();
-        if (!reader->read(&rawBuffer, 0, samplesToRead, excerptStartSample, true, true))
-        {
-            errorMessage = "Unable to read audio data from the selected reference file.";
-            return false;
-        }
-
-        destinationBuffer.setSize(numChannels, samplesToRead);
-        destinationBuffer.clear();
-        destinationBuffer.copyFrom(0, 0, rawBuffer, 0, 0, samplesToRead);
-
-        if (numChannels > 1)
-            destinationBuffer.copyFrom(1, 0, rawBuffer, 1, 0, samplesToRead);
-
-        return true;
-    }
 
 }
 
@@ -225,6 +138,7 @@ OxygenAudioProcessor::OxygenAudioProcessor()
 
 OxygenAudioProcessor::~OxygenAudioProcessor()
 {
+    cancelPendingUpdate();
     cancelAssistantAnalysis();
     assistantJobs.removeAllJobs(true, -1);
 }
@@ -263,7 +177,7 @@ bool OxygenAudioProcessor::isMidiEffect() const
 
 double OxygenAudioProcessor::getTailLengthSeconds() const
 {
-    return 0.0;
+    return rackTailSeconds.load(std::memory_order_relaxed);
 }
 
 int OxygenAudioProcessor::getNumPrograms()
@@ -292,35 +206,106 @@ void OxygenAudioProcessor::changeProgramName (int index, const juce::String& new
 
 void OxygenAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    mainProcessorGraph->setProcessingPrecision(getProcessingPrecision());
-    mainProcessorGraph->setPlayConfigDetails(getMainBusNumInputChannels(),
-                                             getMainBusNumOutputChannels(),
-                                             sampleRate, samplesPerBlock);
-    mainProcessorGraph->prepareToPlay(sampleRate, samplesPerBlock);
+    // Render the serial rack directly. Graph topology publication in JUCE is
+    // asynchronous on a host worker, even when prepareToPlay is called synchronously.
+    const juce::ScopedLock topologyGuard(topologyLock);
+    const auto layout = getBusesLayout();
+    const int channels = getMainBusNumInputChannels();
+    const int blockSize = juce::jmax(1, samplesPerBlock);
+    mainProcessorGraph->setPlayConfigDetails(channels, channels, sampleRate, blockSize);
+    rackScratch.setSize(channels, blockSize);
+    int maximumLatency = 0;
+    for (const auto& node : registeredNodes)
+    {
+        auto* module = node->getProcessor();
+        module->setBusesLayout(layout);
+        module->setRateAndBufferSizeDetails(sampleRate, blockSize);
+        module->setNonRealtime(isNonRealtime());
+        module->prepareToPlay(sampleRate, blockSize);
+        maximumLatency += module->getLatencySamples();
+    }
+    dryHistory.setSize(channels, juce::nextPowerOfTwo(maximumLatency + 1));
+    dryHistory.clear();
+    bypassScratch.setSize(channels, blockSize);
+    dryPosition = restartSamples = 0;
+    hostWasBypassed = false;
+    hostWet.reset(sampleRate, 0.005);
+    hostWet.setCurrentAndTargetValue(1.0);
+    rackPrepared = true;
 
     {
         const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
         assistantHistorySampleRate = sampleRate;
         assistantHistoryChannels = juce::jlimit(1, 2, getMainBusNumInputChannels());
         assistantHistoryCapacity = juce::jmax(4096, juce::roundToInt(assistantHistorySampleRate * assistantAnalysisWindowSeconds));
-        assistantHistoryBuffer.setSize(2, assistantHistoryCapacity);
+        assistantHistoryBuffer.setSize(assistantHistoryChannels, assistantHistoryCapacity);
         assistantHistoryBuffer.clear();
         assistantHistoryWritePosition = 0;
         assistantHistoryNumValidSamples = 0;
-        assistantCapturePeak = 0.0f;
+        assistantSignalFramesLeft = 0;
     }
 
     inputAudioBufferQueue.clear();
     outputAudioBufferQueue.clear();
     
-    // Refresh connections to match the new layout
     updateGraphConnections();
-    setLatencySamples(mainProcessorGraph->getLatencySamples());
+    renderOrder = requestedOrder;
 }
 
 void OxygenAudioProcessor::releaseResources()
 {
-    mainProcessorGraph->releaseResources();
+    const juce::ScopedLock lock(topologyLock);
+    rackPrepared = false;
+    for (const auto& node : registeredNodes)
+        node->getProcessor()->releaseResources();
+}
+
+void OxygenAudioProcessor::reset()
+{
+    resetRackHistory();
+    dryHistory.clear();
+    dryPosition = restartSamples = 0;
+    hostWasBypassed = false;
+    hostWet.setCurrentAndTargetValue(1.0);
+}
+
+void OxygenAudioProcessor::resetRackHistory()
+{
+    for (auto* module : renderOrder)
+        if (module != nullptr)
+            module->reset();
+}
+
+void OxygenAudioProcessor::setNonRealtime(bool offline) noexcept
+{
+    AudioProcessor::setNonRealtime(offline);
+    if (mainProcessorGraph)
+        mainProcessorGraph->setNonRealtime(offline);
+}
+
+void OxygenAudioProcessor::refreshRenderOrder()
+{
+    {
+        const juce::SpinLock::ScopedTryLockType lock(orderLock);
+        if (!lock.isLocked() || requestedOrder.revision == renderOrder.revision)
+            return;
+        std::swap(previousRenderOrder, renderOrder);
+        renderOrder.count = requestedOrder.count;
+        renderOrder.revision = requestedOrder.revision;
+        renderOrder.latency = requestedOrder.latency;
+        std::copy_n(requestedOrder.nodes.begin(), renderOrder.count, renderOrder.nodes.begin());
+    }
+    // A pure reorder keeps the DSP histories. Reset newly inserted processors
+    // here so the UI never mutates the state of an in-flight audio callback.
+    for (auto* module : renderOrder)
+        if (std::find(previousRenderOrder.begin(), previousRenderOrder.end(), module) == previousRenderOrder.end())
+            module->reset();
+}
+
+void OxygenAudioProcessor::processRack(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    for (auto* module : renderOrder)
+        module->processBlock(buffer, midi);
 }
 
 bool OxygenAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -342,78 +327,155 @@ bool OxygenAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) c
   #endif
 }
 
-void OxygenAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+template <typename Sample>
+void OxygenAudioProcessor::advanceDryHistory(const juce::AudioBuffer<Sample>& input, bool renderDry)
 {
-    juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels  = getTotalNumInputChannels();
-    auto totalNumOutputChannels = getTotalNumOutputChannels();
-
-    for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
-        buffer.clear (i, 0, buffer.getNumSamples());
-
-    writeAssistantHistory(assistantHistoryBuffer,
-                          assistantHistoryLock,
-                          assistantHistoryWritePosition,
-                          assistantHistoryNumValidSamples,
-                          assistantHistoryCapacity,
-                          assistantCapturePeak,
-                          buffer);
-
-    const float inL = getChannelMagnitude(buffer, 0);
-    const float inR = (buffer.getNumChannels() > 1) ? getChannelMagnitude(buffer, 1) : inL;
-    inputLevelL.store(inL);
-    inputLevelR.store(inR);
-
-    if (buffer.getNumChannels() > 0)
-        inputAudioBufferQueue.push(buffer);
-
-    // Process audio through the graph
-    mainProcessorGraph->processBlock(buffer, midiMessages);
-    
-    const float outL = getChannelMagnitude(buffer, 0);
-    const float outR = (buffer.getNumChannels() > 1) ? getChannelMagnitude(buffer, 1) : outL;
-    outputLevelL.store(outL);
-    outputLevelR.store(outR);
-
-    // Feed the analyser with a mono sum of the processed output.
-    if (buffer.getNumChannels() > 0)
-        outputAudioBufferQueue.push(buffer);
+    const int historySize = dryHistory.getNumSamples();
+    const int mask = historySize - 1;
+    const int frames = input.getNumSamples();
+    for (int ch = 0; ch < input.getNumChannels(); ++ch)
+    {
+        auto* history = dryHistory.getWritePointer(ch);
+        const auto* source = input.getReadPointer(ch);
+        if (renderDry && renderOrder.latency > 0)
+        {
+            auto* delayed = bypassScratch.getWritePointer(ch);
+            int write = dryPosition;
+            int read = (dryPosition - renderOrder.latency) & mask;
+            for (int n = 0; n < frames; ++n)
+            {
+                delayed[n] = history[read];
+                history[write] = source[n];
+                read = (read + 1) & mask;
+                write = (write + 1) & mask;
+            }
+        }
+        else
+        {
+            if (renderDry)
+                std::copy_n(source, frames, bypassScratch.getWritePointer(ch));
+            for (int offset = 0, write = dryPosition; offset < frames; write = 0)
+            {
+                const int count = std::min(frames - offset, historySize - write);
+                std::copy_n(source + offset, count, history + write);
+                offset += count;
+            }
+        }
+    }
+    dryPosition = (dryPosition + frames) & mask;
 }
 
-void OxygenAudioProcessor::processBlock (juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midiMessages)
+template <typename Sample>
+void OxygenAudioProcessor::processAudio(juce::AudioBuffer<Sample>& buffer, juce::MidiBuffer& midi, bool bypassed)
 {
     juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels  = getTotalNumInputChannels();
-    auto totalNumOutputChannels = getTotalNumOutputChannels();
+    const int channels = buffer.getNumChannels();
+    const int frames = buffer.getNumSamples();
+    const int blockSize = rackScratch.getNumSamples();
+    if (channels == 0 || frames == 0 || blockSize == 0)
+        return;
 
-    for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
-        buffer.clear(i, 0, buffer.getNumSamples());
-
-    writeAssistantHistory(assistantHistoryBuffer,
-                          assistantHistoryLock,
-                          assistantHistoryWritePosition,
-                          assistantHistoryNumValidSamples,
-                          assistantHistoryCapacity,
-                          assistantCapturePeak,
-                          buffer);
+    for (int ch = getTotalNumInputChannels(); ch < channels; ++ch)
+        buffer.clear(ch, 0, frames);
 
     const float inL = getChannelMagnitude(buffer, 0);
-    const float inR = (buffer.getNumChannels() > 1) ? getChannelMagnitude(buffer, 1) : inL;
+    const float inR = channels > 1 ? getChannelMagnitude(buffer, 1) : inL;
     inputLevelL.store(inL);
     inputLevelR.store(inR);
+    writeAssistantHistory(assistantHistoryBuffer, assistantHistoryLock, assistantHistoryWritePosition,
+                          assistantHistoryNumValidSamples, assistantSignalFramesLeft, buffer,
+                          juce::jmax(inL, inR), assistantCaptureGate);
+    inputAudioBufferQueue.push(buffer);
 
-    if (buffer.getNumChannels() > 0)
-        inputAudioBufferQueue.push(buffer);
+    refreshRenderOrder();
+    if (bypassed)
+    {
+        hostWasBypassed = true;
+        hostWet.setCurrentAndTargetValue(0.0);
+    }
+    else if (hostWasBypassed)
+    {
+        // Keep the aligned dry signal during lookahead warm-up. Starting the
+        // rack with clean histories also prevents replay after transport seeks.
+        resetRackHistory();
+        restartSamples = renderOrder.latency;
+        hostWet.setTargetValue(1.0);
+        hostWasBypassed = false;
+    }
 
-    mainProcessorGraph->processBlock(buffer, midiMessages);
+    for (int offset = 0; offset < frames;)
+    {
+        const int count = std::min(blockSize, frames - offset);
+        juce::AudioBuffer<Sample> chunk(buffer.getArrayOfWritePointers(), channels, offset, count);
+        const bool useDry = bypassed || restartSamples > 0 || hostWet.isSmoothing();
+        advanceDryHistory(chunk, useDry);
+        if (!bypassed)
+        {
+            if constexpr (std::is_same_v<Sample, float>)
+                processRack(chunk, midi);
+            else
+            {
+                // The modules use float DSP. Convert once in each direction.
+                juce::AudioBuffer<float> working(rackScratch.getArrayOfWritePointers(), channels, count);
+                for (int ch = 0; ch < channels; ++ch)
+                    std::copy_n(chunk.getReadPointer(ch), count, working.getWritePointer(ch));
+                processRack(working, midi);
+                for (int ch = 0; ch < channels; ++ch)
+                    std::copy_n(working.getReadPointer(ch), count, chunk.getWritePointer(ch));
+            }
+        }
+
+        if (bypassed)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+                std::copy_n(bypassScratch.getReadPointer(ch), count, chunk.getWritePointer(ch));
+        }
+        else if (useDry)
+        {
+            auto* const* wet = chunk.getArrayOfWritePointers();
+            const auto* const* dry = bypassScratch.getArrayOfReadPointers();
+            for (int n = 0; n < count; ++n)
+            {
+                if (restartSamples > 0)
+                {
+                    --restartSamples;
+                    for (int ch = 0; ch < channels; ++ch) wet[ch][n] = (Sample) dry[ch][n];
+                }
+                else
+                {
+                    const double mix = hostWet.getNextValue();
+                    for (int ch = 0; ch < channels; ++ch)
+                        wet[ch][n] = (Sample) (dry[ch][n] + mix * (wet[ch][n] - dry[ch][n]));
+                }
+            }
+        }
+        offset += count;
+    }
 
     const float outL = getChannelMagnitude(buffer, 0);
-    const float outR = (buffer.getNumChannels() > 1) ? getChannelMagnitude(buffer, 1) : outL;
     outputLevelL.store(outL);
-    outputLevelR.store(outR);
+    outputLevelR.store(channels > 1 ? getChannelMagnitude(buffer, 1) : outL);
+    outputAudioBufferQueue.push(buffer);
+}
 
-    if (buffer.getNumChannels() > 0)
-        outputAudioBufferQueue.push(buffer);
+void OxygenAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    processAudio(buffer, midi, false);
+}
+
+void OxygenAudioProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midi)
+{
+    processAudio(buffer, midi, false);
+}
+
+void OxygenAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    processAudio(buffer, midi, true);
+}
+
+void OxygenAudioProcessor::processBlockBypassed(juce::AudioBuffer<double>& buffer, juce::MidiBuffer& midi)
+{
+    processAudio(buffer, midi, true);
 }
 
 void OxygenAudioProcessor::initialiseGraph()
@@ -425,68 +487,119 @@ void OxygenAudioProcessor::initialiseGraph()
     audioInputNode  = mainProcessorGraph->addNode(std::make_unique<juce::AudioProcessorGraph::AudioGraphIOProcessor>(juce::AudioProcessorGraph::AudioGraphIOProcessor::audioInputNode));
     audioOutputNode = mainProcessorGraph->addNode(std::make_unique<juce::AudioProcessorGraph::AudioGraphIOProcessor>(juce::AudioProcessorGraph::AudioGraphIOProcessor::audioOutputNode));
     
-    // Add Modules (Initial Order)
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::EqualizerModule>()));
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::DynamicEqModule>()));
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::MultibandCompressorModule>()));
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::StereoImagerModule>()));
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::GainModule>()));
-    moduleNodes.push_back(mainProcessorGraph->addNode(std::make_unique<oxygen::MaximizerModule>()));
+    registeredNodes.clear();
+    for (const auto& definition : oxygen::moduleCatalogue)
+    {
+        auto node = mainProcessorGraph->addNode(definition.create());
+        if (registeredNodes.size() < oxygen::coreModuleCount)
+            moduleNodes.push_back(node);
+        registeredNodes.push_back(node);
+        oxygen::addRackParameters(*this, definition.automationID, node);
+    }
 
+    // Size every order snapshot once. UI edits publish only the active prefix
+    // and copying it on the audio thread never grows a container.
+    for (auto* order : { &requestedOrder, &renderOrder, &previousRenderOrder })
+        order->nodes.resize(registeredNodes.size());
     updateGraphConnections();
     notifyGraphChanged();
 }
 
 void OxygenAudioProcessor::updateGraphConnections()
 {
-    // Clear all existing connections properly
-    while (!mainProcessorGraph->getConnections().empty())
-        mainProcessorGraph->removeConnection(mainProcessorGraph->getConnections().front());
-    
-    int numInputChannels = getMainBusNumInputChannels();
-    int numOutputChannels = getMainBusNumOutputChannels();
-    const int numChannelsToProcess = juce::jmin(juce::jmin(numInputChannels, numOutputChannels), 2);
-
-    auto addConnectionIfLegal = [this](juce::AudioProcessorGraph::NodeID srcNode, int srcChannel,
-                                       juce::AudioProcessorGraph::NodeID dstNode, int dstChannel)
+    int latency = 0;
+    double tail = 0.0;
+    for (const auto& node : moduleNodes)
     {
-        const juce::AudioProcessorGraph::Connection connection { { srcNode, srcChannel }, { dstNode, dstChannel } };
-        if (mainProcessorGraph->isConnectionLegal(connection))
-            mainProcessorGraph->addConnection(connection);
-    };
-
-    if (moduleNodes.empty())
-    {
-        for (int channel = 0; channel < numChannelsToProcess; ++channel)
-            addConnectionIfLegal(audioInputNode->nodeID, channel, audioOutputNode->nodeID, channel);
-        setLatencySamples(mainProcessorGraph->getLatencySamples());
-        return;
+        latency += node->getProcessor()->getLatencySamples();
+        tail += node->getProcessor()->getTailLengthSeconds();
     }
-
-    // Connect Input -> First Module
-    // Safety check for empty graph processing
-    if (numChannelsToProcess == 0)
-        return;
-
-    for (int channel = 0; channel < numChannelsToProcess; ++channel)
-        addConnectionIfLegal(audioInputNode->nodeID, channel, moduleNodes[0]->nodeID, channel);
-
-    // Connect Modules in sequence
-    for (size_t i = 1; i < moduleNodes.size(); ++i)
     {
-        for (int channel = 0; channel < numChannelsToProcess; ++channel)
-            addConnectionIfLegal(moduleNodes[i - 1]->nodeID, channel, moduleNodes[i]->nodeID, channel);
+        const juce::SpinLock::ScopedLockType lock(orderLock);
+        requestedOrder.count = moduleNodes.size();
+        std::transform(moduleNodes.begin(), moduleNodes.end(), requestedOrder.nodes.begin(),
+                       [](const auto& node) { return node->getProcessor(); });
+        requestedOrder.latency = latency;
+        ++requestedOrder.revision;
     }
+    rackTailSeconds.store(tail, std::memory_order_relaxed);
+    if (rackPrepared)
+        setLatencySamples(latency);
 
-    // Connect Last Module -> Output
-    for (int channel = 0; channel < numChannelsToProcess; ++channel)
-        addConnectionIfLegal(moduleNodes.back()->nodeID, channel, audioOutputNode->nodeID, channel);
+    // Keep the public graph's connections in sync for inspection. Audio uses
+    // the last complete order whenever a UI reorder overlaps a callback.
+    using Update = juce::AudioProcessorGraph::UpdateKind;
+    for (const auto& connection : mainProcessorGraph->getConnections())
+        mainProcessorGraph->removeConnection(connection, Update::none);
+    const int channels = juce::jmin(getMainBusNumInputChannels(), getMainBusNumOutputChannels());
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        auto previous = audioInputNode->nodeID;
+        for (const auto& node : moduleNodes)
+        {
+            mainProcessorGraph->addConnection({ { previous, ch }, { node->nodeID, ch } }, Update::none);
+            previous = node->nodeID;
+        }
+        mainProcessorGraph->addConnection({ { previous, ch }, { audioOutputNode->nodeID, ch } }, Update::none);
+    }
+}
 
-    setLatencySamples(mainProcessorGraph->getLatencySamples());
+OxygenAudioProcessor::RackNodes OxygenAudioProcessor::getModuleNodes() const
+{
+    const juce::ScopedLock lock(topologyLock);
+    return moduleNodes;
+}
+
+juce::StringArray OxygenAudioProcessor::getAvailableModules() const
+{
+    const juce::ScopedLock lock(topologyLock);
+    juce::StringArray names;
+    for (const auto& node : registeredNodes)
+        if (std::find(moduleNodes.begin(), moduleNodes.end(), node) == moduleNodes.end())
+            names.add(node->getProcessor()->getName());
+    return names;
+}
+
+bool OxygenAudioProcessor::insertModule(const juce::String& name)
+{
+    const juce::ScopedLock lock(topologyLock);
+    const auto slot = std::find_if(registeredNodes.begin(), registeredNodes.end(), [&](const auto& node)
+    {
+        return node->getProcessor()->getName() == name;
+    });
+    if (slot == registeredNodes.end() || std::find(moduleNodes.begin(), moduleNodes.end(), *slot) != moduleNodes.end())
+        return false;
+    // Keep the existing output trim and final limiter after the new processor.
+    const auto position = std::find_if(moduleNodes.begin(), moduleNodes.end(), [](const auto& node)
+    {
+        return dynamic_cast<oxygen::GainModule*>(node->getProcessor()) != nullptr
+            || dynamic_cast<oxygen::MaximizerModule*>(node->getProcessor()) != nullptr;
+    });
+    (*slot)->getProcessor()->getBypassParameter()->setValueNotifyingHost(0.0f);
+    moduleNodes.insert(position, *slot);
+    updateGraphConnections();
+    notifyGraphChanged();
+    return true;
+}
+
+bool OxygenAudioProcessor::removeModule(const juce::String& name)
+{
+    const juce::ScopedLock lock(topologyLock);
+    const auto slot = std::find_if(moduleNodes.begin(), moduleNodes.end(), [&](const auto& node)
+    {
+        return node->getProcessor()->getName() == name && dynamic_cast<oxygen::OptionalModule*>(node->getProcessor());
+    });
+    if (slot == moduleNodes.end())
+        return false;
+    moduleNodes.erase(slot);
+    updateGraphConnections();
+    notifyGraphChanged();
+    return true;
 }
 
 void OxygenAudioProcessor::moveModuleUp(int index)
 {
+    const juce::ScopedLock lock(topologyLock);
     if (index > 0 && index < (int)moduleNodes.size())
     {
         std::swap(moduleNodes[index], moduleNodes[index - 1]);
@@ -497,6 +610,7 @@ void OxygenAudioProcessor::moveModuleUp(int index)
 
 void OxygenAudioProcessor::moveModuleDown(int index)
 {
+    const juce::ScopedLock lock(topologyLock);
     if (index >= 0 && index < (int)moduleNodes.size() - 1)
     {
         std::swap(moduleNodes[index], moduleNodes[index + 1]);
@@ -514,12 +628,13 @@ void OxygenAudioProcessor::cancelAssistantAnalysis()
     assistantJobs.removeAllJobs(true, 0);
 }
 
-void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, AssistantCallback callback)
+void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, AssistantCallback callback,
+                                                         oxygen::AssistantContext context)
 {
     cancelAssistantAnalysis();
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     assistantCancellation = cancelled;
-    assistantJobs.addJob([this, reference, callback = std::move(callback), cancelled]
+    assistantJobs.addJob([this, reference, context, callback = std::move(callback), cancelled]
     {
         const oxygen::InferenceEngine::CancellationCheck shouldCancel = [cancelled]
         {
@@ -531,8 +646,8 @@ void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, Assist
         bool success = false;
         try
         {
-            success = reference ? createReferenceMatchSuggestion(params, error, shouldCancel)
-                                : createMasterAssistantSuggestion(params, shouldCancel);
+            success = reference ? createReferenceMatchSuggestion(params, error, shouldCancel, context.referenceEqAmount, context.referenceSmoothingOctaves)
+                                : createMasterAssistantSuggestion(params, shouldCancel, context);
         }
         catch (const oxygen::AnalysisCancelled&)
         {
@@ -563,16 +678,9 @@ bool OxygenAudioProcessor::triggerMasterAssistant()
 }
 
 bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringParameters& params,
-    const oxygen::InferenceEngine::CancellationCheck& shouldCancel)
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, const oxygen::AssistantContext& context)
 {
-    const float minSignalGain = juce::Decibels::decibelsToGain(assistantMinSignalDb);
-    float capturedPeak = 0.0f;
-    {
-        const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
-        capturedPeak = assistantCapturePeak;
-    }
-
-    if (capturedPeak < minSignalGain)
+    if (!hasAssistantCapturedSignal())
         return false;
 
     double capturedSampleRate = 44100.0;
@@ -581,7 +689,7 @@ bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringPara
         return false;
 
     params = (inferenceEngine != nullptr)
-           ? inferenceEngine->predict(analysisBuffer, capturedSampleRate, {}, shouldCancel)
+           ? inferenceEngine->predict(analysisBuffer, capturedSampleRate, context, shouldCancel, captureAssistantRack())
            : oxygen::MasteringParameters {};
 
     return params.usedAnalysis;
@@ -592,73 +700,99 @@ bool OxygenAudioProcessor::applyMasterAssistantSuggestion(const oxygen::Masterin
     if (!suggestion.usedAnalysis)
         return false;
 
+    const juce::ScopedLock lock(topologyLock);
+    if (suggestion.previewRack && *suggestion.previewRack != *captureAssistantRack())
+        return false;
     applyMasteringParameters(suggestion);
 
     return true;
 }
 
-bool OxygenAudioProcessor::loadReferenceAudioFile(const juce::File& referenceFile, juce::String& errorMessage)
+OxygenAudioProcessor::ReferenceRequest OxygenAudioProcessor::beginReferenceLoad()
 {
-    juce::AudioBuffer<float> referenceBuffer;
-    double referenceSampleRate = 44100.0;
-    if (!loadReferenceAudioExcerpt(referenceFile, referenceBuffer, referenceSampleRate, errorMessage))
-        return false;
+    const juce::ScopedLock lock(referenceLock);
+    if (pendingReference) pendingReference->store(true);
+    pendingReference = std::make_shared<std::atomic<bool>>(false);
+    return pendingReference;
+}
 
-    const juce::SpinLock::ScopedLockType referenceLock(loadedReferenceLock);
-    loadedReferenceAudioBuffer = std::move(referenceBuffer);
-    loadedReferenceSampleRate = referenceSampleRate;
-    loadedReferenceFileName = referenceFile.getFileName();
+bool OxygenAudioProcessor::readAndStoreReference(const juce::File& file, const ReferenceRequest& cancelled,
+                                                juce::String& error)
+{
+    auto recording = std::make_shared<ReferenceRecording>();
+    if (!oxygen::readReferenceExcerpt(file, recording->audio, recording->sampleRate, error,
+                                      [&] { return cancelled->load(); }))
+        return false;
+    recording->name = file.getFileName();
+
+    const juce::ScopedLock lock(referenceLock);
+    if (cancelled->load()) return false;
+    loadedReference = std::move(recording);
     return true;
+}
+
+bool OxygenAudioProcessor::loadReferenceAudioFile(const juce::File& file, juce::String& error)
+{
+    return readAndStoreReference(file, beginReferenceLoad(), error);
+}
+
+void OxygenAudioProcessor::loadReferenceAudioFileAsync(const juce::File& file, ReferenceLoadCallback callback)
+{
+    cancelAssistantAnalysis();
+    auto cancelled = beginReferenceLoad();
+    assistantCancellation = cancelled;
+    assistantJobs.addJob([this, file, callback = std::move(callback), cancelled]
+    {
+        juce::String error;
+        bool ok = false;
+        try { ok = readAndStoreReference(file, cancelled, error); }
+        catch (const std::exception&) { error = "Unable to load the reference recording."; }
+        if (cancelled->load()) return;
+        juce::MessageManager::callAsync([callback, cancelled, error, ok]
+        {
+            if (!cancelled->load()) callback(ok, error);
+        });
+    });
 }
 
 void OxygenAudioProcessor::clearLoadedReferenceAudio()
 {
-    const juce::SpinLock::ScopedLockType referenceLock(loadedReferenceLock);
-    loadedReferenceAudioBuffer.setSize(0, 0);
-    loadedReferenceSampleRate = 44100.0;
-    loadedReferenceFileName.clear();
+    const juce::ScopedLock lock(referenceLock);
+    if (pendingReference) pendingReference->store(true);
+    pendingReference.reset();
+    loadedReference.reset();
 }
 
 bool OxygenAudioProcessor::hasLoadedReferenceAudio() const
 {
-    const juce::SpinLock::ScopedLockType referenceLock(loadedReferenceLock);
-    return loadedReferenceAudioBuffer.getNumSamples() > 0;
+    const juce::ScopedLock lock(referenceLock);
+    return loadedReference != nullptr;
 }
 
 juce::String OxygenAudioProcessor::getLoadedReferenceName() const
 {
-    const juce::SpinLock::ScopedLockType referenceLock(loadedReferenceLock);
-    return loadedReferenceFileName;
+    const juce::ScopedLock lock(referenceLock);
+    return loadedReference ? loadedReference->name : juce::String {};
 }
 
 bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
-    const oxygen::InferenceEngine::CancellationCheck& shouldCancel)
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves)
 {
-    const float minSignalGain = juce::Decibels::decibelsToGain(assistantMinSignalDb);
-    float capturedPeak = 0.0f;
-    {
-        const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
-        capturedPeak = assistantCapturePeak;
-    }
-
-    if (capturedPeak < minSignalGain)
+    if (!hasAssistantCapturedSignal())
     {
         errorMessage = "No mix signal was captured for matching.";
         return false;
     }
 
-    juce::AudioBuffer<float> referenceBuffer;
-    double referenceSampleRate = 44100.0;
+    std::shared_ptr<const ReferenceRecording> reference;
     {
-        const juce::SpinLock::ScopedLockType referenceLock(loadedReferenceLock);
-        if (loadedReferenceAudioBuffer.getNumSamples() < 1024)
-        {
-            errorMessage = "No valid reference file is loaded.";
-            return false;
-        }
-
-        referenceBuffer = loadedReferenceAudioBuffer;
-        referenceSampleRate = loadedReferenceSampleRate;
+        const juce::ScopedLock lock(referenceLock);
+        reference = loadedReference;
+    }
+    if (reference == nullptr)
+    {
+        errorMessage = "No valid reference file is loaded.";
+        return false;
     }
 
     double capturedSampleRate = 44100.0;
@@ -671,7 +805,7 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
 
     params = (inferenceEngine != nullptr)
            ? inferenceEngine->matchReference(sourceBuffer, capturedSampleRate,
-                                             referenceBuffer, referenceSampleRate, shouldCancel)
+                                             reference->audio, reference->sampleRate, shouldCancel, eqAmount, smoothingOctaves, captureAssistantRack())
            : oxygen::MasteringParameters {};
 
     if (!params.usedAnalysis)
@@ -680,6 +814,22 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
         return false;
     }
     return true;
+}
+
+std::shared_ptr<const oxygen::AssistantRackState> OxygenAudioProcessor::captureAssistantRack() const
+{
+    auto state = std::make_shared<oxygen::AssistantRackState>();
+    const juce::ScopedLock lock(topologyLock);
+    for (const auto& node : moduleNodes)
+    {
+        const auto slot = std::find(registeredNodes.begin(), registeredNodes.end(), node);
+        jassert(slot != registeredNodes.end());
+        auto& item = state->emplace_back();
+        item.catalogueIndex = static_cast<size_t>(slot - registeredNodes.begin());
+        for (auto* parameter : node->getProcessor()->getParameters())
+            item.normalisedValues.push_back(parameter->getValue());
+    }
+    return state;
 }
 
 void OxygenAudioProcessor::applyMasteringParameters(const oxygen::MasteringParameters& params)
@@ -701,8 +851,9 @@ juce::AudioProcessorEditor* OxygenAudioProcessor::createEditor()
 
 void OxygenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
+    const juce::ScopedLock lock(topologyLock);
     juce::ValueTree root(pluginStateType);
-    root.setProperty("version", 2, nullptr);
+    root.setProperty("version", 3, nullptr);
 
     juce::ValueTree moduleOrder(moduleOrderStateType);
     for (const auto& name : getCurrentModuleOrder())
@@ -713,7 +864,7 @@ void OxygenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     }
 
     juce::ValueTree moduleStates(moduleStatesType);
-    for (const auto& node : moduleNodes)
+    for (const auto& node : registeredNodes)
     {
         if (auto* processor = node->getProcessor())
         {
@@ -733,6 +884,7 @@ void OxygenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 
 void OxygenAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
+    const juce::ScopedLock lock(topologyLock);
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState == nullptr)
         return;
@@ -741,36 +893,21 @@ void OxygenAudioProcessor::setStateInformation (const void* data, int sizeInByte
     if (!root.isValid() || !root.hasType(pluginStateType))
         return;
 
-    if (auto orderState = root.getChildWithName(moduleOrderStateType); orderState.isValid())
-    {
-        juce::StringArray savedOrder;
-        for (const auto& child : orderState)
+    const auto states = root.getChildWithName(moduleStatesType);
+    if (states.isValid())
+        for (const auto& node : registeredNodes)
         {
-            if (child.hasProperty("name"))
-                savedOrder.add(child["name"].toString());
+            auto* module = node->getProcessor();
+            const auto state = states.getChildWithProperty("name", module->getName());
+            if (state.isValid() || dynamic_cast<oxygen::OptionalModule*>(module) != nullptr)
+                restoreParameters(state, *module);
         }
 
-        applyModuleOrder(savedOrder);
-    }
-
-    if (auto states = root.getChildWithName(moduleStatesType); states.isValid())
-    {
-        for (const auto& moduleState : states)
-        {
-            const auto moduleName = moduleState["name"].toString();
-            auto it = std::find_if(moduleNodes.begin(), moduleNodes.end(),
-                                   [&moduleName](const juce::AudioProcessorGraph::Node::Ptr& node)
-                                   {
-                                       return node != nullptr
-                                           && node->getProcessor() != nullptr
-                                           && node->getProcessor()->getName() == moduleName;
-                                   });
-
-            if (it != moduleNodes.end())
-                if (auto* processor = (*it)->getProcessor())
-                    restoreParameters(moduleState, *processor);
-        }
-    }
+    juce::StringArray savedOrder;
+    for (const auto& child : root.getChildWithName(moduleOrderStateType))
+        if (child.hasProperty("name"))
+            savedOrder.add(child["name"].toString());
+    applyModuleOrder(savedOrder);
 }
 
 float OxygenAudioProcessor::getInputLevel(int channel) const
@@ -786,16 +923,21 @@ float OxygenAudioProcessor::getOutputLevel(int channel) const
 void OxygenAudioProcessor::resetAssistantAnalysisCapture()
 {
     const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
-    assistantHistoryBuffer.clear();
     assistantHistoryWritePosition = 0;
     assistantHistoryNumValidSamples = 0;
-    assistantCapturePeak = 0.0f;
+    assistantSignalFramesLeft = 0;
 }
 
 bool OxygenAudioProcessor::hasAssistantCapturedSignal() const
 {
     const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
-    return assistantCapturePeak >= juce::Decibels::decibelsToGain(assistantMinSignalDb);
+    return assistantSignalFramesLeft > 0;
+}
+
+double OxygenAudioProcessor::getAssistantCaptureSeconds() const
+{
+    const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
+    return assistantHistorySampleRate > 0.0 ? assistantHistoryNumValidSamples / assistantHistorySampleRate : 0.0;
 }
 
 void OxygenAudioProcessor::setGraphChangedCallback(std::function<void()> callback)
@@ -818,10 +960,7 @@ juce::StringArray OxygenAudioProcessor::getCurrentModuleOrder() const
 
 void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder)
 {
-    if (savedOrder.isEmpty())
-        return;
-
-    std::vector<juce::AudioProcessorGraph::Node::Ptr> remaining(moduleNodes.begin(), moduleNodes.end());
+    auto remaining = registeredNodes;
     std::vector<juce::AudioProcessorGraph::Node::Ptr> reordered;
     reordered.reserve(moduleNodes.size());
 
@@ -842,13 +981,22 @@ void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder)
         }
     }
 
-    reordered.insert(reordered.end(), remaining.begin(), remaining.end());
+    // Older sessions list only the original rack. Keep unlisted optional
+    // modules outside the signal path, including their latency.
+    for (const auto& node : remaining)
+        if (dynamic_cast<oxygen::OptionalModule*>(node->getProcessor()) == nullptr)
+            reordered.push_back(node);
     moduleNodes = std::move(reordered);
     updateGraphConnections();
     notifyGraphChanged();
 }
 
 void OxygenAudioProcessor::notifyGraphChanged()
+{
+    triggerAsyncUpdate();
+}
+
+void OxygenAudioProcessor::handleAsyncUpdate()
 {
     if (graphChangedCallback)
         graphChangedCallback();

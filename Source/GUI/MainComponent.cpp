@@ -171,13 +171,14 @@ void MainComponent::timerCallback()
     if (assistantUiState == AssistantUiState::listeningMasterAssistant
         || assistantUiState == AssistantUiState::listeningReference)
     {
-        const auto nowMs = juce::Time::getMillisecondCounterHiRes();
-        const auto elapsedMs = nowMs - assistantListenStartMs;
-        assistantListenProgress = juce::jlimit(0.0, 1.0, elapsedMs / assistantListenDurationMs);
+        const double captured = audioProcessor.getAssistantCaptureSeconds();
+        assistantListenProgress = juce::jlimit(0.0, 1.0, captured / OxygenAudioProcessor::assistantAnalysisWindowSeconds);
 
         if (auto* window = dynamic_cast<AssistantDialog*>(assistantListenWindow.getComponent()))
         {
             window->progress = assistantListenProgress;
+            if (auto* analyse = window->getButton("Analyze now"))
+                analyse->setEnabled(captured >= 0.4);
             window->repaint();
         }
 
@@ -314,9 +315,7 @@ void MainComponent::startAssistantListening()
     beginListeningSession(AssistantUiState::listeningMasterAssistant,
                           "LISTENING...",
                           "Master Assistant Listening",
-                          "Listening to your mix now.\n"
-                          "Loudness may rise after processing.\n"
-                          "Play the loudest section if needed.");
+                          "Play a representative section of your mix. Analyze now uses the audio captured so far.");
 }
 
 void MainComponent::startReferenceWorkflow()
@@ -324,43 +323,49 @@ void MainComponent::startReferenceWorkflow()
     if (assistantUiState != AssistantUiState::idle)
         return;
 
+    assistantUiState = AssistantUiState::choosingReference;
+    setAssistantButtonsEnabled(false);
+    const auto generation = ++assistantUiGeneration;
     referenceFileChooser = std::make_unique<juce::FileChooser>("Choose a reference audio file",
-                                                               juce::File(),
-                                                               "*.wav;*.flac");
+                                                               juce::File(), "*.wav;*.flac");
+    juce::Component::SafePointer<MainComponent> safe(this);
+    referenceFileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe, generation](const juce::FileChooser& chooser)
+        {
+            if (safe == nullptr || safe->assistantUiGeneration != generation) return;
+            const auto file = chooser.getResult();
+            safe->referenceFileChooser.reset();
+            safe->assistantUiState = AssistantUiState::idle;
+            safe->setAssistantButtonsEnabled(true);
+            if (file != juce::File()) safe->startReferenceListening(file);
+        });
+}
 
-    juce::Component::SafePointer<MainComponent> safeThis(this);
-    referenceFileChooser->launchAsync(juce::FileBrowserComponent::openMode
-                                      | juce::FileBrowserComponent::canSelectFiles,
-                                      [safeThis] (const juce::FileChooser& chooser)
-                                      {
-                                          if (safeThis == nullptr)
-                                              return;
-
-                                          const juce::File selectedFile = chooser.getResult();
-                                          safeThis->referenceFileChooser.reset();
-
-                                          if (selectedFile == juce::File())
-                                              return;
-
-                                          juce::MouseCursor::showWaitCursor();
-                                          juce::String errorMessage;
-                                          if (!safeThis->audioProcessor.loadReferenceAudioFile(selectedFile, errorMessage))
-                                          {
-                                              juce::MouseCursor::hideWaitCursor();
-                                              juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                                                                                     "Reference Match",
-                                                                                     errorMessage);
-                                              return;
-                                          }
-                                          juce::MouseCursor::hideWaitCursor();
-
-                                         safeThis->beginListeningSession(AssistantUiState::listeningReference,
-                                                                         "LISTENING...",
-                                                                         "Reference Listening",
-                                                                         "Reference ready.\n"
-                                                                         "Listening to your mix now.\n"
-                                                                         "Play the loudest section.");
-                                      });
+void MainComponent::startReferenceListening(const juce::File& file)
+{
+    if (assistantUiState != AssistantUiState::idle) return;
+    const auto generation = ++assistantUiGeneration;
+    assistantUiState = AssistantUiState::loadingReference;
+    setAssistantButtonsEnabled(false);
+    referenceButton->setButtonText("LOADING...");
+    auto* window = new AssistantDialog("Reference Match", "Finding a representative excerpt in the reference...",
+                                       juce::AlertWindow::NoIcon);
+    window->progress = -1.0;
+    window->addProgressBarComponent(window->progress);
+    showProgressWindow(window, 234);
+    juce::Component::SafePointer<MainComponent> safe(this);
+    audioProcessor.loadReferenceAudioFileAsync(file, [safe, generation](bool success, juce::String error)
+    {
+        if (safe == nullptr || safe->assistantUiGeneration != generation) return;
+        if (!success)
+        {
+            safe->cancelAssistantListening();
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Reference Match", error);
+            return;
+        }
+        safe->beginListeningSession(AssistantUiState::listeningReference, "LISTENING...", "Reference Listening",
+            "Play a representative section of your mix. Analyze now uses the audio captured so far.");
+    });
 }
 
 void MainComponent::cancelAssistantListening()
@@ -372,7 +377,6 @@ void MainComponent::cancelAssistantListening()
     assistantApplyWindow = nullptr;
     assistantUiState = AssistantUiState::idle;
     assistantListenProgress = 0.0;
-    assistantListenStartMs = 0.0;
     setAssistantButtonsEnabled(true);
     if (masterAssistButton != nullptr)
         masterAssistButton->setButtonText("MASTER ASSIST");
@@ -406,10 +410,32 @@ void MainComponent::completeAssistantListening()
         return;
     }
 
+    oxygen::AssistantContext context;
+    if (auto* window = assistantListenWindow.getComponent())
+    {
+        if (auto* target = window->getComboBoxComponent("targetLufs"))
+        {
+            if (target->getSelectedItemIndex() > 0)
+                context.targetLufs = target->getText().getFloatValue();
+            target->setEnabled(false);
+        }
+        if (auto* amount = window->getComboBoxComponent("referenceEqAmount"))
+        {
+            context.referenceEqAmount = 0.01f * amount->getText().getFloatValue();
+            amount->setEnabled(false);
+        }
+        if (auto* smoothing = window->getComboBoxComponent("referenceSmoothing"))
+        {
+            context.referenceSmoothingOctaves = smoothing->getText().getFloatValue();
+            smoothing->setEnabled(false);
+        }
+    }
     assistantUiState = AssistantUiState::analysing;
     assistantListenProgress = -1.0; // Indeterminate while the captured audio is analysed.
     if (auto* window = dynamic_cast<AssistantDialog*>(assistantListenWindow.getComponent()))
     {
+        if (auto* analyse = window->getButton("Analyze now"))
+            analyse->setEnabled(false);
         window->progress = assistantListenProgress;
         window->message.setText("Listening complete.\nAnalyzing audio and preparing your master...\nPlease wait for the Apply confirmation.");
         window->repaint();
@@ -449,11 +475,15 @@ void MainComponent::completeAssistantListening()
             }
             safeThis->pendingAssistantParameters = suggestion;
             safeThis->pendingAssistantWindowTitle = title;
-            safeThis->showAssistantApplyConfirmation(title,
-                reference ? "Reference analysis complete.\nApply the matched settings from \""
-                            + shortenForDialog(referenceName, 28) + "\"?"
-                          : "Analysis complete.\nApply the recommended mastering settings to the modules?");
-        });
+            juce::String message = reference ? "Apply matched settings from \"" + shortenForDialog(referenceName, 28) + "\"?"
+                                             : "Apply the recommended mastering settings?";
+            if (suggestion.previewLufs)
+                message += "\nTarget " + juce::String(suggestion.targetLufs, 1) + " LUFS. Rack preview "
+                        + juce::String(*suggestion.previewLufs, 1) + " LUFS.";
+            if (suggestion.previewTruePeakDb)
+                message += " Peak " + juce::String(*suggestion.previewTruePeakDb, 1) + " dBTP.";
+            safeThis->showAssistantApplyConfirmation(title, message);
+        }, context);
 }
 
 void MainComponent::showAssistantApplyConfirmation(const juce::String& windowTitle,
@@ -487,8 +517,8 @@ void MainComponent::showAssistantApplyConfirmation(const juce::String& windowTit
                                                 {
                                                     juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                                                                                            safeThis->pendingAssistantWindowTitle,
-                                                                                           "Unable to apply settings.\n"
-                                                                                           "No valid audio profile is available.");
+                                                                                           "The rack changed after this preview.\n"
+                                                                                           "Run the analysis again to update the suggestion.");
                                                 }
                                             }
 
@@ -519,7 +549,6 @@ void MainComponent::beginListeningSession(AssistantUiState state,
     audioProcessor.resetAssistantAnalysisCapture();
     assistantUiState = state;
     assistantListenProgress = 0.0;
-    assistantListenStartMs = juce::Time::getMillisecondCounterHiRes();
 
     if (masterAssistButton != nullptr)
         masterAssistButton->setButtonText(state == AssistantUiState::listeningMasterAssistant
@@ -532,10 +561,33 @@ void MainComponent::beginListeningSession(AssistantUiState state,
     setAssistantButtonsEnabled(false);
 
     auto* listenWindow = new AssistantDialog(windowTitle, windowMessage, juce::AlertWindow::NoIcon);
+    if (state == AssistantUiState::listeningReference)
+    {
+        listenWindow->addComboBox("referenceEqAmount", { "0%", "25%", "50%", "75%", "100%" }, "Reference EQ amount");
+        listenWindow->getComboBoxComponent("referenceEqAmount")->setSelectedId(5);
+        listenWindow->addComboBox("referenceSmoothing", { "0", "0.5", "1", "2" }, "Additional EQ smoothing (octaves)");
+    }
+    else
+    {
+        listenWindow->addComboBox("targetLufs", { "Automatic", "-9", "-12", "-14", "-16", "-18", "-23" },
+                                  "Target loudness (LUFS)");
+    }
     listenWindow->addProgressBarComponent(listenWindow->progress);
+    listenWindow->addButton("Analyze now", 2, juce::KeyPress(juce::KeyPress::returnKey));
+    auto* analyse = listenWindow->getButton("Analyze now");
+    analyse->setEnabled(false);
+    analyse->onClick = [safe = juce::Component::SafePointer<MainComponent>(this)]
+    {
+        if (safe != nullptr) safe->completeAssistantListening();
+    };
+    showProgressWindow(listenWindow, state == AssistantUiState::listeningReference ? 358 : 300);
+}
+
+void MainComponent::showProgressWindow(juce::AlertWindow* listenWindow, int height)
+{
     listenWindow->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     listenWindow->setAlwaysOnTop(true);
-    listenWindow->centreAroundComponent(this, 460, 245);
+    listenWindow->centreAroundComponent(this, 460, height);
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
     const auto generation = assistantUiGeneration;

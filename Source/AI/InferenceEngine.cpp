@@ -1,11 +1,15 @@
 #include "InferenceEngine.h"
 #include "MasteringParameterApplier.h"
+#include "../Modules/ModuleCatalogue.h"
 #include "../DSP/FourBandCrossover.h"
 #include "../DSP/EqResponseFit.h"
+#include "../DSP/ProgramLoudness.h"
+#include "../DSP/ReconstructedPeak.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <limits>
 #include <tuple>
 #include <vector>
 
@@ -89,172 +93,11 @@ namespace oxygen
             return 10.0f * std::log10((float) juce::jmax(meanSquare, 1.0e-12));
         }
 
-        float loudnessMeanSquareToLufs(double meanSquare)
-        {
-            return -0.691f + meanSquareToDbSafe(meanSquare);
-        }
-
-        juce::dsp::IIR::Coefficients<double>::Ptr makeKWeightingShelf(double sampleRate)
-        {
-            constexpr double frequency = 1681.974450955533;
-            constexpr double gainDb = 3.999843853973347;
-            constexpr double q = 0.7071752369554196;
-            constexpr double vbExponent = 0.4996667741545416;
-            const auto k = std::tan(juce::MathConstants<double>::pi * frequency / sampleRate);
-            const auto vh = std::pow(10.0, gainDb / 20.0);
-            const auto vb = std::pow(vh, vbExponent);
-            const auto a0 = 1.0 + k / q + k * k;
-            return new juce::dsp::IIR::Coefficients<double>(
-                (vh + vb * k / q + k * k) / a0,
-                2.0 * (k * k - vh) / a0,
-                (vh - vb * k / q + k * k) / a0,
-                1.0,
-                2.0 * (k * k - 1.0) / a0,
-                (1.0 - k / q + k * k) / a0);
-        }
-
-        juce::dsp::IIR::Coefficients<double>::Ptr makeKWeightingHighPass(double sampleRate)
-        {
-            constexpr double frequency = 38.13547087602444;
-            constexpr double q = 0.5003270373238773;
-            const auto k = std::tan(juce::MathConstants<double>::pi * frequency / sampleRate);
-            const auto a0 = 1.0 + k / q + k * k;
-            return new juce::dsp::IIR::Coefficients<double>(
-                1.0 / a0, -2.0 / a0, 1.0 / a0,
-                1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0);
-        }
-
-        std::pair<float, float> measureProgramLoudness(const juce::AudioBuffer<float>& recentAudio,
-                                                       int numChannels,
-                                                       int numSamples,
-                                                       double sampleRate,
-                                                       const InferenceEngine::CancellationCheck& shouldCancel)
-        {
-            checkCancellation(shouldCancel);
-            using Filter = juce::dsp::IIR::Filter<double>;
-            std::array<Filter, 2> highPassFilters;
-            std::array<Filter, 2> highShelfFilters;
-
-            const auto highPassCoefficients = makeKWeightingHighPass(sampleRate);
-            const auto highShelfCoefficients = makeKWeightingShelf(sampleRate);
-
-            std::vector<double> weightedEnergy((size_t) numSamples, 0.0);
-
-            for (int channel = 0; channel < numChannels; ++channel)
-            {
-                highPassFilters[(size_t) channel].coefficients = highPassCoefficients;
-                highShelfFilters[(size_t) channel].coefficients = highShelfCoefficients;
-                highPassFilters[(size_t) channel].reset();
-                highShelfFilters[(size_t) channel].reset();
-
-                const auto* input = recentAudio.getReadPointer(channel);
-                for (int sample = 0; sample < numSamples; ++sample)
-                {
-                    if ((sample & 4095) == 0) checkCancellation(shouldCancel);
-                    const double highPassed = highPassFilters[(size_t) channel].processSample((double) input[sample]);
-                    const double weightedSample = highShelfFilters[(size_t) channel].processSample(highPassed);
-                    weightedEnergy[(size_t) sample] += weightedSample * weightedSample;
-                }
-            }
-
-            std::vector<double> prefixEnergy((size_t) numSamples + 1, 0.0);
-            for (int sample = 0; sample < numSamples; ++sample)
-                prefixEnergy[(size_t) sample + 1] = prefixEnergy[(size_t) sample] + weightedEnergy[(size_t) sample];
-
-            const int integratedWindow = juce::jmax(1, juce::roundToInt(sampleRate * 0.4));
-            const int integratedStep = juce::jmax(1, juce::roundToInt(sampleRate * 0.1));
-            const int shortTermWindow = juce::jmax(integratedWindow, juce::roundToInt(sampleRate * 3.0));
-
-            std::vector<double> gatedMeanSquares;
-            float shortTermLufs = -100.0f;
-
-            for (int start = 0; start + integratedWindow <= numSamples; start += integratedStep)
-            {
-                const int end = start + integratedWindow;
-                const int blockSize = end - start;
-
-                const double blockEnergy = prefixEnergy[(size_t) end] - prefixEnergy[(size_t) start];
-                const double blockMeanSquare = blockEnergy / (double) blockSize;
-                const float blockLufs = loudnessMeanSquareToLufs(blockMeanSquare);
-
-                if (blockLufs > -70.0f)
-                    gatedMeanSquares.push_back(blockMeanSquare);
-
-            }
-
-            if (numSamples >= shortTermWindow)
-            {
-                for (int start = 0; start + shortTermWindow <= numSamples; start += integratedStep)
-                {
-                    const int end = start + shortTermWindow;
-                    const double energy = prefixEnergy[(size_t) end] - prefixEnergy[(size_t) start];
-                    shortTermLufs = juce::jmax(shortTermLufs,
-                                               loudnessMeanSquareToLufs(energy / (double) shortTermWindow));
-                }
-            }
-            else if (numSamples > 0)
-            {
-                shortTermLufs = loudnessMeanSquareToLufs(prefixEnergy.back() / (double) numSamples);
-            }
-
-            float integratedLufs = -100.0f;
-            if (!gatedMeanSquares.empty())
-            {
-                const double ungatedMean = std::accumulate(gatedMeanSquares.begin(), gatedMeanSquares.end(), 0.0)
-                                         / (double) gatedMeanSquares.size();
-                const float relativeGateLufs = loudnessMeanSquareToLufs(ungatedMean) - 10.0f;
-
-                double integratedMean = 0.0;
-                int integratedCount = 0;
-
-                for (const double meanSquare : gatedMeanSquares)
-                {
-                    if (loudnessMeanSquareToLufs(meanSquare) >= relativeGateLufs)
-                    {
-                        integratedMean += meanSquare;
-                        ++integratedCount;
-                    }
-                }
-
-                if (integratedCount > 0)
-                    integratedLufs = loudnessMeanSquareToLufs(integratedMean / (double) integratedCount);
-                else
-                    integratedLufs = loudnessMeanSquareToLufs(ungatedMean);
-            }
-
-            return { integratedLufs, shortTermLufs };
-        }
-
         float measureStrictTruePeak(const juce::AudioBuffer<float>& recentAudio, int numChannels, int numSamples,
                                     const InferenceEngine::CancellationCheck& shouldCancel)
         {
-            constexpr int oversamplingFactor = 4;
-            float peak = 0.0f;
-            std::array<float, 4096> oversampled {};
-            for (int channel = 0; channel < numChannels; ++channel)
-            {
-                juce::WindowedSincInterpolator interpolator;
-                const auto* input = recentAudio.getReadPointer(channel);
-                for (int sample = 0; sample < numSamples; ++sample)
-                {
-                    if ((sample & 4095) == 0) checkCancellation(shouldCancel);
-                    peak = juce::jmax(peak, std::abs(input[sample]));
-                }
-                // Keep interpolation state across small output chunks, so cancellation
-                // never has to wait for an entire 60-second sinc reconstruction.
-                int consumed = 0;
-                const int total = numSamples * oversamplingFactor;
-                for (int offset = 0; offset < total; offset += (int) oversampled.size())
-                {
-                    checkCancellation(shouldCancel);
-                    const int count = juce::jmin((int) oversampled.size(), total - offset);
-                    consumed += interpolator.process(1.0 / (double) oversamplingFactor,
-                        input + consumed, oversampled.data(), count, numSamples - consumed, 0);
-                    for (int sample = 0; sample < count; ++sample)
-                        peak = juce::jmax(peak, std::abs(oversampled[(size_t) sample]));
-                }
-            }
-            return peak;
+            return dsp::reconstructedPeak4x(recentAudio, numChannels, numSamples,
+                                            [&] { checkCancellation(shouldCancel); });
         }
 
         std::array<float, eqBandCount + 1> makeEqBandEdges(float maxFreq)
@@ -730,7 +573,7 @@ namespace oxygen
             features.gatedRmsDb = features.rmsDb;
             features.crestDb = features.truePeakDb - features.rmsDb;
             std::tie(features.integratedLufs, features.shortTermLufs)
-                = measureProgramLoudness(recentAudio, numChannels, numSamples, sampleRate, shouldCancel);
+                = dsp::measureProgramLoudness(recentAudio, sampleRate, [&] { checkCancellation(shouldCancel); });
             if (features.integratedLufs > -99.0f)
                 features.gatedRmsDb = features.integratedLufs;
 
@@ -2339,58 +2182,334 @@ namespace oxygen
         return params;
     }
 
-    // Render the existing pre-limiter rack offline. This measures the combined
-    // effect of EQ, dynamic cuts, compression and width instead of adding guessed
-    // trim values. No preview processing runs on the audio callback.
+    static std::unique_ptr<MasteringModule> copyModule(size_t index, const AssistantModuleState* saved)
+    {
+        auto module = moduleCatalogue.at(index).create();
+        if (saved)
+        {
+            const auto& controls = module->getParameters();
+            for (int p = 0; p < controls.size(); ++p)
+                controls[p]->setValueNotifyingHost(saved->normalisedValues.at((size_t) p));
+        }
+        return module;
+    }
+
+    static constexpr int previewBlockSize = 512;
+
+    static void renderModule(MasteringModule& module, juce::AudioBuffer<float>& data,
+                             const InferenceEngine::CancellationCheck& shouldCancel)
+    {
+        juce::MidiBuffer midi;
+        for (int start = 0; start < data.getNumSamples(); start += previewBlockSize)
+        {
+            checkCancellation(shouldCancel);
+            juce::AudioBuffer<float> block(data.getArrayOfWritePointers(), data.getNumChannels(), start,
+                juce::jmin(previewBlockSize, data.getNumSamples() - start));
+            module.processBlock(block, midi);
+        }
+    }
+
+    using BandProfile = std::array<float, eqBandCount>;
+
+    // Average band energy complements the initial robust median estimate:
+    // this pass measures the spectrum actually printed by the candidate rack.
+    static BandProfile renderedBandProfile(const juce::AudioBuffer<float>& audio, double rate, double bandwidth,
+                                           const InferenceEngine::CancellationCheck& shouldCancel)
+    {
+        const int frames = std::min(audio.getNumSamples(), juce::roundToInt(0.32 * rate));
+        const int fftSize = juce::nextPowerOfTwo(frames);
+        juce::dsp::FFT fft(juce::roundToInt(std::log2(fftSize)));
+        juce::dsp::WindowingFunction<float> window((size_t) frames, juce::dsp::WindowingFunction<float>::hann);
+        bandwidth = std::min(20000.0, bandwidth);
+        const auto edges = makeEqBandEdges((float) bandwidth);
+        std::array<int, eqBandCount + 1> boundaries {};
+        for (size_t i = 0; i < boundaries.size(); ++i)
+            boundaries[i] = (int) std::ceil(std::min<double>(bandwidth, edges[i]) * fftSize / rate);
+        std::array<double, eqBandCount> power {};
+        std::vector<float> data((size_t) fftSize * 2);
+        const auto starts = makeFrameStarts(audio.getNumSamples(), frames, std::max(1, frames / 4));
+        for (int start : starts)
+        {
+            checkCancellation(shouldCancel);
+            for (int ch = 0; ch < std::min(2, audio.getNumChannels()); ++ch)
+            {
+                std::fill(data.begin(), data.end(), 0.0f);
+                std::copy_n(audio.getReadPointer(ch, start), frames, data.begin());
+                window.multiplyWithWindowingTable(data.data(), (size_t) frames);
+                fft.performFrequencyOnlyForwardTransform(data.data(), true);
+                for (size_t band = 0; band < power.size(); ++band)
+                    for (int bin = boundaries[band]; bin < boundaries[band + 1]; ++bin)
+                        power[band] += juce::square((double) data[(size_t) bin]);
+            }
+        }
+        BandProfile spectrum {};
+        for (size_t i = 0; i < spectrum.size(); ++i)
+            spectrum[i] = meanSquareToDbSafe(power[i]);
+        return spectrum;
+    }
+
+    static void smoothReferenceDifferences(BandProfile& referenceDeltaDb, const BandProfile& referenceWeights,
+                                           float smoothingOctaves)
+    {
+        if (std::isfinite(smoothingOctaves) && smoothingOctaves > 0.0f)
+        {
+            // Smooth the target in log-frequency before solving for overlapping
+            // filters. Unsupported reference bins carry zero weight.
+            const auto raw = referenceDeltaDb;
+            const float sigma = juce::jlimit(0.05f, 2.0f, smoothingOctaves);
+            for (size_t i = 0; i < raw.size(); ++i)
+            {
+                double sum = 0.0, weights = 0.0;
+                for (size_t j = 0; j < raw.size(); ++j)
+                {
+                    const float distance = std::log2(eqBandCenters[j] / eqBandCenters[i]) / sigma;
+                    const float weight = referenceWeights[j] * std::exp(-0.5f * distance * distance);
+                    sum += raw[j] * weight;
+                    weights += weight;
+                }
+                if (weights > 0.0)
+                    referenceDeltaDb[i] = (float) (sum / weights);
+            }
+        }
+    }
+
+    static float centredSpectralError(const BandProfile& reference, const BandProfile& output,
+                                      const BandProfile& weights, BandProfile& difference)
+    {
+        double weightedMean = 0.0, total = 0.0;
+        for (size_t i = 0; i < reference.size(); ++i)
+        {
+            difference[i] = reference[i] - output[i];
+            weightedMean += weights[i] * difference[i];
+            total += weights[i];
+        }
+        if (total <= 0.0)
+            return 0.0f;
+        double energy = 0.0;
+        for (size_t i = 0; i < reference.size(); ++i)
+        {
+            difference[i] -= (float) (weightedMean / total);
+            energy += weights[i] * juce::square((double) difference[i]);
+        }
+        return (float) std::sqrt(energy / total);
+    }
+
+    // Reference Match keeps insert settings when Apply writes the core modules.
+    // Estimate the source profile with those inserts in their relative order.
+    // Calibration later measures their actual interaction with the complete rack.
+    static AnalysisFeatures analyseReferenceSource(const juce::AudioBuffer<float>& input, double rate,
+                                                   const AssistantRackState* snapshot, bool& hasActiveInsert,
+                                                   const InferenceEngine::CancellationCheck& shouldCancel)
+    {
+        std::vector<std::unique_ptr<MasteringModule>> inserts;
+        const int channels = juce::jmin(2, input.getNumChannels());
+        int latency = 0;
+        if (snapshot && channels > 0 && std::isfinite(rate) && rate >= 16000.0)
+            for (const auto& saved : *snapshot)
+            {
+                if (saved.catalogueIndex < coreModuleCount) continue;
+                checkCancellation(shouldCancel);
+                auto module = copyModule(saved.catalogueIndex, &saved);
+                if (module->getBypassParameter()->getValue() >= 0.5f) continue;
+                module->setPlayConfigDetails(channels, channels, rate, previewBlockSize);
+                module->prepareToPlay(rate, previewBlockSize);
+                latency += module->getLatencySamples();
+                inserts.push_back(std::move(module));
+            }
+        hasActiveInsert = !inserts.empty();
+        if (inserts.empty())
+            return extractFeatures(input, rate, shouldCancel);
+        juce::AudioBuffer<float> processed(channels, input.getNumSamples() + latency);
+        processed.clear();
+        for (int ch = 0; ch < channels; ++ch)
+            processed.copyFrom(ch, 0, input, ch, 0, input.getNumSamples());
+        for (auto& module : inserts)
+            renderModule(*module, processed, shouldCancel);
+        juce::AudioBuffer<float> aligned(processed.getArrayOfWritePointers(), channels, latency, input.getNumSamples());
+        return extractFeatures(aligned, rate, shouldCancel);
+    }
+
     static void calibrateLoudness(MasteringParameters& params,
                                   const juce::AudioBuffer<float>& audio, double sampleRate,
                                   float targetLufs, float reductionBudgetDb,
-                                  const InferenceEngine::CancellationCheck& shouldCancel)
+                                  const InferenceEngine::CancellationCheck& shouldCancel,
+                                  std::shared_ptr<const AssistantRackState> snapshot,
+                                  const std::function<void(const juce::AudioBuffer<float>&)>& onBestRender = {})
     {
-        checkCancellation(shouldCancel);
-        constexpr int blockSize = 512;
+        const auto check = [&] { checkCancellation(shouldCancel); };
+        check();
+        constexpr int blockSize = previewBlockSize;
         const int channels = juce::jmin(2, audio.getNumChannels());
-        juce::AudioBuffer<float> preview(channels, audio.getNumSamples());
-        for (int channel = 0; channel < channels; ++channel)
-            preview.copyFrom(channel, 0, audio, channel, 0, audio.getNumSamples());
-        std::array<std::unique_ptr<juce::AudioProcessor>, 5> rack {
-            std::make_unique<EqualizerModule>(), std::make_unique<DynamicEqModule>(),
-            std::make_unique<MultibandCompressorModule>(), std::make_unique<StereoImagerModule>(),
-            std::make_unique<GainModule>()
-        };
-        for (auto& module : rack)
+        const int samples = audio.getNumSamples();
+        const size_t count = snapshot ? snapshot->size() : coreModuleCount;
+        std::vector<std::unique_ptr<MasteringModule>> rack;
+        size_t trimIndex = count, limiterIndex = count;
+        int latency = 0, limiterInputLatency = 0;
+
+        // Instantiate the same processors and starting settings as the captured
+        // session. All calibration and parameter changes are private to this job.
+        params.previewRack = std::move(snapshot);
+        const float baseTrim = params.outputGain;
+        params.maximizerThreshold = 0.0f;
+        for (size_t i = 0; i < count; ++i)
         {
+            check();
+            const auto* saved = params.previewRack ? &(*params.previewRack)[i] : nullptr;
+            auto module = copyModule(saved ? saved->catalogueIndex : i, saved);
             applyParametersToModule(module.get(), params);
             module->setPlayConfigDetails(channels, channels, sampleRate, blockSize);
             module->prepareToPlay(sampleRate, blockSize);
+            if (module->getBypassParameter()->getValue() < 0.5f)
+            {
+                if (dynamic_cast<GainModule*>(module.get()))
+                    trimIndex = i;
+                if (dynamic_cast<MaximizerModule*>(module.get()))
+                {
+                    limiterIndex = i;
+                    limiterInputLatency = latency;
+                }
+            }
+            latency += module->getLatencySamples();
+            rack.push_back(std::move(module));
         }
-        juce::MidiBuffer midi;
-        for (int start = 0; start < preview.getNumSamples(); start += blockSize)
+        // Cache the prefix ahead of both level controls. Keep its absolute time
+        // origin so downstream envelopes/FFT hops see the same samples as the DAW.
+        juce::AudioBuffer<float> prefix(channels, samples + latency);
+        prefix.clear();
+        for (int ch = 0; ch < channels; ++ch)
+            prefix.copyFrom(ch, 0, audio, ch, 0, samples);
+        const size_t firstVariable = std::min(trimIndex, limiterIndex);
+        for (size_t i = 0; i < firstVariable; ++i)
+            renderModule(*rack[i], prefix, shouldCancel);
+
+        juce::AudioBuffer<float> output;
+        const auto aligned = [&](juce::AudioBuffer<float>& buffer, int delay)
         {
-            checkCancellation(shouldCancel);
-            juce::AudioBuffer<float> block(preview.getArrayOfWritePointers(), channels, start,
-                                           juce::jmin(blockSize, preview.getNumSamples() - start));
-            for (auto& module : rack)
-                module->processBlock(block, midi);
-        }
-        const float measuredLufs = measureProgramLoudness(preview, channels, preview.getNumSamples(), sampleRate, shouldCancel).first;
-        const float peakDb = gainToDbSafe(measureStrictTruePeak(preview, channels, preview.getNumSamples(), shouldCancel));
-        if (measuredLufs <= -99.0f || !std::isfinite(measuredLufs) || !std::isfinite(peakDb))
+            return juce::AudioBuffer<float>(buffer.getArrayOfWritePointers(), channels, delay, samples);
+        };
+        const auto peakOf = [&](juce::AudioBuffer<float>& data, int delay)
+        {
+            const auto view = aligned(data, delay);
+            return gainToDbSafe(measureStrictTruePeak(view, channels, samples, shouldCancel));
+        };
+        float limiterInputDb = -100.0f;
+        const auto render = [&](bool measureHeadroom)
+        {
+            output.makeCopyOf(prefix, true);
+            for (size_t i = firstVariable; i < count; ++i)
+            {
+                auto& module = *rack[i];
+                if (i == limiterIndex)
+                {
+                    module.getBypassParameter()->setValueNotifyingHost(measureHeadroom ? 1.0f : 0.0f);
+                    if (measureHeadroom)
+                        limiterInputDb = peakOf(output, limiterInputLatency);
+                }
+                applyParametersToModule(&module, params);
+                module.prepareToPlay(sampleRate, blockSize);
+                renderModule(module, output, shouldCancel);
+            }
+            return dsp::measureProgramLoudness(aligned(output, latency), sampleRate, check).first;
+        };
+
+        // The first pass includes every insert and bypass except for the active
+        // limiter's gain law, which is temporarily bypassed to measure headroom.
+        const bool trimActive = trimIndex < count;
+        const bool limiterActive = limiterIndex < count;
+        const float baseline = render(true);
+        params.targetLufs = targetLufs;
+        if (baseline <= -99.0f || !std::isfinite(baseline))
+        {
+            params.usedAnalysis = false;
             return;
-        // Available headroom is clean gain, not limiting. Only the last few dB
-        // above the measured true peak consume the transient reduction budget.
-        const float driveDb = juce::jlimit(-48.0f, 48.0f,
-            juce::jmin(targetLufs - measuredLufs,
-                       params.maximizerCeiling - peakDb + reductionBudgetDb));
-        params.maximizerThreshold = -juce::jmax(0.0f, driveDb);
-        if (driveDb < 0.0f)
-            params.outputGain *= juce::Decibels::decibelsToGain(driveDb);
+        }
+        if (!limiterActive && !trimActive)
+        {
+            params.previewLufs = baseline;
+            params.previewTruePeakDb = peakOf(output, latency);
+            if (onBestRender) onBestRender(aligned(output, latency));
+            return;
+        }
+
+        // With a bypassed Maximizer the only available gain is the physical
+        // 0..2 trim. With a bypassed trim, limiter drive can only be positive.
+        const float lower = trimActive ? -48.0f : 0.0f;
+        const float physicalUpper = limiterActive ? 48.0f : gainToDbSafe(2.0f / baseTrim);
+        const float headroom = limiterActive ? params.maximizerCeiling - limiterInputDb + reductionBudgetDb
+                                            : params.maximizerCeiling - peakOf(output, latency);
+        const float deliveryCeiling = params.maximizerCeiling;
+        const bool hasPostProcessing = limiterActive && std::any_of(
+            rack.begin() + (std::ptrdiff_t) limiterIndex + 1, rack.end(),
+            [](const auto& module) { return module->getBypassParameter()->getValue() < 0.5f; });
+        // Subsequent processing (or a bypassed limiter) may produce peaks
+        // between the phases of the four-times reconstruction.
+        const float peakLimit = deliveryCeiling - (hasPostProcessing || !limiterActive ? 0.12f : 0.0f);
+        float upper = juce::jlimit(lower, physicalUpper, headroom);
+        float drive = juce::jlimit(lower, upper, targetLufs - baseline);
+        const auto setDrive = [&](float db)
+        {
+            params.maximizerThreshold = limiterActive ? -std::max(0.0f, db) : 0.0f;
+            params.outputGain = trimActive ? juce::jlimit(0.0f, 2.0f, baseTrim *
+                juce::Decibels::decibelsToGain(limiterActive ? std::min(db, 0.0f) : db)) : baseTrim;
+        };
+        float bestDrive = drive, bestCeiling = deliveryCeiling;
+        float bestError = std::numeric_limits<float>::max();
+        float bestExcess = std::numeric_limits<float>::max();
+        for (int pass = 0; pass < 6; ++pass)
+        {
+            check();
+            setDrive(drive);
+            const float loudness = render(false);
+            const float peak = peakOf(output, latency);
+            if (!std::isfinite(loudness) || loudness <= -99.0f || !std::isfinite(peak))
+                break;
+            const float error = targetLufs - loudness;
+            const float excess = std::max(0.0f, peak - peakLimit);
+            if (excess < bestExcess || (juce::exactlyEqual(excess, bestExcess) && std::abs(error) < bestError))
+            {
+                bestDrive = drive;
+                bestCeiling = params.maximizerCeiling;
+                bestError = std::abs(error);
+                bestExcess = excess;
+                params.previewLufs = loudness;
+                params.previewTruePeakDb = peak;
+                if (onBestRender) onBestRender(aligned(output, latency));
+            }
+            const float oldCeiling = params.maximizerCeiling;
+            if (excess > 0.0f)
+            {
+                // A filter after the Maximizer can raise the final peak. Use
+                // internal ceiling headroom before sacrificing programme level.
+                // Lowering the internal ceiling also consumes reduction budget.
+                if (hasPostProcessing && pass < 3)
+                {
+                    const float availableInputCut = trimIndex < limiterIndex ? lower : 0.0f;
+                    const float minimum = std::min(oldCeiling, std::max(-60.0f,
+                        limiterInputDb + availableInputCut - reductionBudgetDb));
+                    params.maximizerCeiling = std::max(minimum, oldCeiling - excess - 0.05f);
+                    upper = juce::jlimit(lower, physicalUpper,
+                        params.maximizerCeiling - limiterInputDb + reductionBudgetDb);
+                }
+                if (std::abs(oldCeiling - params.maximizerCeiling) < 0.025f)
+                    upper = std::max(lower, drive - excess - 0.05f);
+            }
+            const float next = juce::jlimit(lower, upper, drive + error);
+            if ((bestExcess <= 0.0f && bestError <= 0.5f)
+                || (std::abs(next - drive) < 0.025f && std::abs(oldCeiling - params.maximizerCeiling) < 0.025f))
+                break;
+            drive = next;
+        }
+        setDrive(bestDrive);
+        params.maximizerCeiling = bestCeiling;
+        if (!params.previewLufs)
+            params.usedAnalysis = false;
     }
 
     MasteringParameters InferenceEngine::predict(const juce::AudioBuffer<float>& recentAudio,
                                                  double sampleRate,
                                                  const AssistantContext& context,
-                                                 const CancellationCheck& shouldCancel)
+                                                 const CancellationCheck& shouldCancel,
+                                                 std::shared_ptr<const AssistantRackState> rack)
     {
         juce::ScopedNoDenormals noDenormals;
         const auto features = extractFeatures(recentAudio, sampleRate, shouldCancel);
@@ -2407,8 +2526,10 @@ namespace oxygen
                               || resolved.genre == AssistantGenre::Chamber;
         const float budget = transparent ? 1.0f : (features.crestDb < 7.0f ? 1.2f : 2.5f);
         params.maximizerCeiling = juce::jmin(params.maximizerCeiling, -1.0f);
-        calibrateLoudness(params, recentAudio, sampleRate,
-                          juce::jmin(genre.targetLoudnessDb + direction.loudnessBiasDb, -9.5f), budget, shouldCancel);
+        const float automaticTarget = juce::jmin(genre.targetLoudnessDb + direction.loudnessBiasDb, -9.5f);
+        const float target = context.targetLufs && std::isfinite(*context.targetLufs)
+                           ? juce::jlimit(-24.0f, -9.0f, *context.targetLufs) : automaticTarget;
+        calibrateLoudness(params, recentAudio, sampleRate, target, budget, shouldCancel, std::move(rack));
         return params;
     }
 
@@ -2416,10 +2537,13 @@ namespace oxygen
                                                         double sourceSampleRate,
                                                         const juce::AudioBuffer<float>& referenceAudio,
                                                         double referenceSampleRate,
-                                                        const CancellationCheck& shouldCancel)
+                                                        const CancellationCheck& shouldCancel,
+                                                        float eqAmount, float smoothingOctaves,
+                                                        std::shared_ptr<const AssistantRackState> rack)
     {
         juce::ScopedNoDenormals noDenormals;
-        const auto sourceFeatures = extractFeatures(sourceAudio, sourceSampleRate, shouldCancel);
+        bool hasActiveInsert = false;
+        const auto sourceFeatures = analyseReferenceSource(sourceAudio, sourceSampleRate, rack.get(), hasActiveInsert, shouldCancel);
         auto params = predictFromFeatures(sourceFeatures, {});
         const auto referenceFeatures = extractFeatures(referenceAudio, referenceSampleRate, shouldCancel);
         if (!sourceFeatures.valid || !referenceFeatures.valid)
@@ -2465,7 +2589,30 @@ namespace oxygen
                 (referenceDeltaDb[i] - levelOffset) * edge
                     * (0.72f + 0.20f * referenceMatch.tonalConfidence));
         }
-        const auto fittedReferenceEq = dsp::fitEqResponse(referenceDeltaDb, referenceWeights, sourceSampleRate);
+        smoothReferenceDifferences(referenceDeltaDb, referenceWeights, smoothingOctaves);
+        auto fittedReferenceEq = dsp::fitEqResponse(referenceDeltaDb, referenceWeights, sourceSampleRate);
+        const float amount = std::isfinite(eqAmount) ? juce::jlimit(0.0f, 1.0f, eqAmount) : 1.0f;
+        // The main rack also changes the spectrum after the graphic EQ (most
+        // notably through compression and limiting). Refine against its output
+        // even without inserts, provided the initial comparison calls for EQ.
+        const bool needsTonalCorrection = hasActiveInsert
+            || std::any_of(fittedReferenceEq.begin(), fittedReferenceEq.end(),
+                           [](float gainDb) { return std::abs(gainDb) >= 0.25f; });
+        bool eqIsActive = rack == nullptr;
+        if (rack)
+        {
+            const auto graphicEq = std::find_if(rack->begin(), rack->end(),
+                [](const AssistantModuleState& module) { return module.catalogueIndex == 0; });
+            if (graphicEq != rack->end())
+            {
+                const auto module = copyModule(graphicEq->catalogueIndex, &*graphicEq);
+                eqIsActive = module->getBypassParameter()->getValue() < 0.5f;
+            }
+        }
+        const bool refineFinalSpectrum = eqIsActive && needsTonalCorrection && amount > 0.0f && weightSum > 0.0f;
+        if (!refineFinalSpectrum)
+            for (auto& gainDb : fittedReferenceEq)
+                gainDb *= amount;
         params.eqBandGains = fittedReferenceEq;
 
         const auto maxPersistence = [] (const auto& values, int startBand, int endBand)
@@ -2738,10 +2885,59 @@ namespace oxygen
                                                             params.maximizerRelease);
 
         params.maximizerCeiling = juce::jmin(params.maximizerCeiling, -1.0f);
-        calibrateLoudness(params, sourceAudio, sourceSampleRate,
-                          juce::jlimit(-20.0f, -9.0f, referenceProgramLoudnessDb),
-                          sourceFeatures.crestDb < 7.0f ? 1.2f : 2.8f, shouldCancel);
+        const float target = juce::jlimit(-20.0f, -9.0f, referenceProgramLoudnessDb);
+        const float budget = sourceFeatures.crestDb < 7.0f ? 1.2f : 2.8f;
+        if (!refineFinalSpectrum)
+        {
+            calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
+            return params;
+        }
 
+        // One bounded residual correction on the complete active chain. Choose
+        // the full-strength curve before scaling it by the user's EQ amount.
+        const auto targetSpectrum = renderedBandProfile(referenceAudio, referenceSampleRate, sharedBandwidth, shouldCancel);
+        BandProfile outputSpectrum {}, residual {};
+        const auto record = [&](const juce::AudioBuffer<float>& output)
+        {
+            outputSpectrum = renderedBandProfile(output, sourceSampleRate, sharedBandwidth, shouldCancel);
+        };
+        auto best = params;
+        calibrateLoudness(best, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
+        if (!best.previewLufs)
+            return best;
+        BandProfile feedbackWeights {};
+        const float referencePeak = *std::max_element(targetSpectrum.begin(), targetSpectrum.end());
+        const float outputPeak = *std::max_element(outputSpectrum.begin(), outputSpectrum.end());
+        for (size_t i = 0; i < feedbackWeights.size(); ++i)
+        {
+            const float support = std::min(targetSpectrum[i] - referencePeak, outputSpectrum[i] - outputPeak);
+            if (eqBandCenters[i] <= sharedBandwidth)
+                feedbackWeights[i] = juce::jlimit(0.0f, 1.0f, (support + 50.0f) / 6.0f);
+        }
+        const float initialError = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
+        if (initialError > 0.25f)
+        {
+            smoothReferenceDifferences(residual, feedbackWeights, smoothingOctaves);
+            const auto correction = dsp::fitEqResponse(residual, feedbackWeights, sourceSampleRate);
+            auto refined = params;
+            for (size_t i = 0; i < correction.size(); ++i)
+                refined.eqBandGains[i] = juce::jlimit(-4.2f, 4.2f, fittedReferenceEq[i]
+                                                + juce::jlimit(-2.5f, 2.5f, correction[i] * 0.75f));
+            calibrateLoudness(refined, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
+            if (refined.previewLufs)
+            {
+                const float error = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
+                const float loudnessTolerance = std::abs(*best.previewLufs - target) + 0.75f;
+                if (error + 0.05f < initialError && std::abs(*refined.previewLufs - target) <= loudnessTolerance
+                    && *refined.previewTruePeakDb <= std::max(params.maximizerCeiling, *best.previewTruePeakDb) + 0.02f)
+                    best = std::move(refined);
+            }
+        }
+        if (amount >= 1.0f)
+            return best;
+        for (size_t i = 0; i < params.eqBandGains.size(); ++i)
+            params.eqBandGains[i] = amount * best.eqBandGains[i];
+        calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
         return params;
     }
 }

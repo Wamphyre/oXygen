@@ -22,12 +22,12 @@ namespace oxygen
         juce::Slider threshSlider;
         juce::Slider releaseSlider;
         juce::Slider ceilingSlider;
-        
-        juce::Label threshLabel;
+        juce::Slider clipSlider;
         using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
         std::unique_ptr<SliderAttachment> threshAttachment;
         std::unique_ptr<SliderAttachment> releaseAttachment;
         std::unique_ptr<SliderAttachment> ceilingAttachment;
+        std::unique_ptr<SliderAttachment> clipAttachment;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MaximizerEditor)
     };

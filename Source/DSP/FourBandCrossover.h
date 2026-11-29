@@ -14,8 +14,9 @@ namespace oxygen::dsp
         the same accumulated phase response and avoids the mismatched branch
         topology that otherwise colours the signal around the crossover points.
 
-        Users of this class should still recombine processing as a delta against
-        the dry signal when an exact unity null is required.
+        The reconstructed signal has flat magnitude and the combined phase
+        response of the three crossovers. Parallel processing should mix
+        filtered dry and wet bands to preserve this phase alignment.
     */
     template <typename SampleType>
     class FourBandCrossover
@@ -23,9 +24,12 @@ namespace oxygen::dsp
     public:
         void prepare(const juce::dsp::ProcessSpec& spec)
         {
+            sampleRate = spec.sampleRate;
             rootSplit.prepare(spec);
             lowSplit.prepare(spec);
             highSplit.prepare(spec);
+            lowBranchAllPass.setType(juce::dsp::LinkwitzRileyFilterType::allpass);
+            highBranchAllPass.setType(juce::dsp::LinkwitzRileyFilterType::allpass);
             lowBranchAllPass.prepare(spec);
             highBranchAllPass.prepare(spec);
             reset();
@@ -45,6 +49,12 @@ namespace oxygen::dsp
 
         void setCrossovers(SampleType lowMid, SampleType midHigh, SampleType high)
         {
+            const auto upper = static_cast<SampleType>(sampleRate * 0.45);
+            const auto spacing = std::min(static_cast<SampleType>(20), upper / 4);
+            lowMid = juce::jlimit(spacing, upper - 2 * spacing, lowMid);
+            midHigh = juce::jlimit(lowMid + spacing, upper - spacing, midHigh);
+            high = juce::jlimit(midHigh + spacing, upper, high);
+
             if (approximatelyEqual(lowMid, currentLowMid)
                 && approximatelyEqual(midHigh, currentMidHigh)
                 && approximatelyEqual(high, currentHigh))
@@ -71,15 +81,8 @@ namespace oxygen::dsp
             SampleType highPath = 0;
             rootSplit.processSample(channel, input, lowPath, highPath);
 
-            SampleType phaseLowA = 0;
-            SampleType phaseLowB = 0;
-            lowBranchAllPass.processSample(channel, lowPath, phaseLowA, phaseLowB);
-            const auto phaseMatchedLowPath = phaseLowA + phaseLowB;
-
-            SampleType phaseHighA = 0;
-            SampleType phaseHighB = 0;
-            highBranchAllPass.processSample(channel, highPath, phaseHighA, phaseHighB);
-            const auto phaseMatchedHighPath = phaseHighA + phaseHighB;
+            const auto phaseMatchedLowPath = lowBranchAllPass.processSample(channel, lowPath);
+            const auto phaseMatchedHighPath = highBranchAllPass.processSample(channel, highPath);
 
             lowSplit.processSample(channel, phaseMatchedLowPath, bands[0], bands[1]);
             highSplit.processSample(channel, phaseMatchedHighPath, bands[2], bands[3]);
@@ -93,6 +96,7 @@ namespace oxygen::dsp
             return std::abs(a - b) <= static_cast<SampleType>(1.0e-4);
         }
 
+        double sampleRate = 44100.0;
         Filter rootSplit;
         Filter lowSplit;
         Filter highSplit;

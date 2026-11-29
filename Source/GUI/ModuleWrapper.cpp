@@ -1,6 +1,7 @@
 #include "ModuleWrapper.h"
 #include "Theme.h"
 #include "../Modules/MaximizerModule.h"
+#include "../Modules/OptionalModule.h"
 
 namespace oxygen
 {
@@ -11,6 +12,7 @@ namespace oxygen
         : moduleName(name), moduleEditor(std::move(editor))
     {
         addAndMakeVisible(bypassButton);
+        bypassButton.setComponentID("bypass-" + name);
         bypassButton.setClickingTogglesState(true);
         bypassButton.setColour(juce::TextButton::buttonOnColourId, juce::Colours::red.darker());
         
@@ -19,8 +21,8 @@ namespace oxygen
             bypassAttachment = std::make_unique<juce::ParameterAttachment>(*bypassParam, [this](float v) {
                 bypassButton.setToggleState(v > 0.5f, juce::dontSendNotification);
             });
-            bypassButton.onClick = [this, bypassParam] {
-                bypassParam->setValueNotifyingHost(bypassButton.getToggleState() ? 1.0f : 0.0f);
+            bypassButton.onClick = [this] {
+                bypassAttachment->setValueAsCompleteGesture(bypassButton.getToggleState() ? 1.0f : 0.0f);
             };
             // Sync initial state
             bypassButton.setToggleState(bypassParam->getValue() > 0.5f, juce::dontSendNotification);
@@ -37,6 +39,13 @@ namespace oxygen
         addAndMakeVisible(downButton);
         downButton.setButtonText(juce::CharPointer_UTF8("\xe2\x86\x93")); // Down arrow
         downButton.onClick = [this] { if (onMoveDown) onMoveDown(); };
+
+        if (dynamic_cast<OptionalModule*>(processor) != nullptr)
+        {
+            removeButton.setComponentID("remove-" + name);
+            addAndMakeVisible(removeButton);
+            removeButton.onClick = [this] { if (onRemove) onRemove(); };
+        }
 
         if (auto* maximizerModule = dynamic_cast<oxygen::MaximizerModule*>(processor))
         {
@@ -86,7 +95,7 @@ namespace oxygen
 
         constexpr int headerButtonWidth = 40;
         constexpr int headerModeWidth = 148;
-        const int rightControlsWidth = headerButtonWidth * 4
+        const int rightControlsWidth = headerButtonWidth * 4 + (removeButton.isVisible() ? 68 : 0)
                                      + (modeAttachment != nullptr ? headerModeWidth + 8 : 0);
 
         g.setColour(oxygen::Theme::Colors::OnSurface);
@@ -113,6 +122,8 @@ namespace oxygen
         upButton.setBounds(headerArea.removeFromRight(40).reduced(5));
         bypassButton.setBounds(headerArea.removeFromRight(40).reduced(5));
 
+        if (removeButton.isVisible())
+            removeButton.setBounds(headerArea.removeFromRight(68).reduced(3, 3));
         if (modeAttachment != nullptr)
         {
             auto modeArea = headerArea.removeFromRight(148).reduced(4, 4);

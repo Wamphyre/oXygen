@@ -14,6 +14,7 @@ namespace oxygen
         ~EqualizerModule() override;
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+        void reset() override;
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
 
         bool hasEditor() const override { return true; }
@@ -48,11 +49,15 @@ namespace oxygen
         std::vector<std::unique_ptr<Filter>> filters;
         std::array<juce::LinearSmoothedValue<float>, NumBands> smoothedGains;
 
-        float lastGains[NumBands];
-        double lastSampleRate = 0.0;
+        std::array<std::atomic<float>*, NumBands> gainParameters {};
+        std::array<float, NumBands> lastGains {};
+        std::array<bool, NumBands> bandNeedsProcessing {};
+        static constexpr int controlInterval = 16;
+        int samplesUntilUpdate = 0;
+        double preparedSampleRate = 0.0;
 
         // Helper to update filters
-        void updateFilters(int numSamples);
+        void setBandGain(int band, float gainDb);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(EqualizerModule)
     };

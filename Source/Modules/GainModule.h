@@ -25,8 +25,15 @@ namespace oxygen
         {
             juce::ignoreUnused(samplesPerBlock);
             smoothedGain.reset(sampleRate, 0.02);
+            reset();
+        }
+
+        void reset() override
+        {
             smoothedGain.setCurrentAndTargetValue(*gainParam);
         }
+        bool hasEditor() const override { return true; }
+        juce::AudioProcessorEditor* createEditor() override { return new juce::GenericAudioProcessorEditor(*this); }
         void releaseResources() override {}
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
@@ -36,11 +43,7 @@ namespace oxygen
 
             smoothedGain.setTargetValue(*gainParam);
 
-            const auto startGain = smoothedGain.getCurrentValue();
-            const auto endGain = smoothedGain.skip(buffer.getNumSamples());
-
-            for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
-                buffer.applyGainRamp(channel, 0, buffer.getNumSamples(), startGain, endGain);
+            smoothedGain.applyGain(buffer, buffer.getNumSamples());
         }
 
     private:

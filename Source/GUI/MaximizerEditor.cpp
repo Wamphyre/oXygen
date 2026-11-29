@@ -24,6 +24,9 @@ namespace oxygen
         setupSlider(threshSlider, threshAttachment, "Threshold");
         setupSlider(ceilingSlider, ceilingAttachment, "Ceiling");
         setupSlider(releaseSlider, releaseAttachment, "Release");
+        setupSlider(clipSlider, clipAttachment, "SoftClip");
+        clipSlider.setTextValueSuffix("%");
+        clipSlider.setTooltip("Blend in soft clipping before the lookahead limiter.");
 
         setSize(300, 130);
     }
@@ -38,7 +41,7 @@ namespace oxygen
         g.setFont(oxygen::Theme::Fonts::getBody().withHeight(12.0f));
 
         auto bounds = getLocalBounds().toFloat();
-        const float width = bounds.getWidth() / 3.0f;
+        const float width = bounds.getWidth() / 4.0f;
 
         auto drawLabel = [&](const juce::String& text)
         {
@@ -49,6 +52,7 @@ namespace oxygen
         drawLabel("Threshold");
         drawLabel("Ceiling");
         drawLabel("Release");
+        drawLabel("Soft Clip");
     }
 
     void MaximizerEditor::resized()
@@ -56,10 +60,11 @@ namespace oxygen
         auto bounds = getLocalBounds();
         bounds.removeFromBottom(25);
 
-        const int width = bounds.getWidth() / 3;
+        const int width = bounds.getWidth() / 4;
 
         threshSlider.setBounds(bounds.removeFromLeft(width).reduced(15, 0));
         ceilingSlider.setBounds(bounds.removeFromLeft(width).reduced(15, 0));
-        releaseSlider.setBounds(bounds.reduced(15, 0));
+        releaseSlider.setBounds(bounds.removeFromLeft(width).reduced(15, 0));
+        clipSlider.setBounds(bounds.reduced(15, 0));
     }
 }

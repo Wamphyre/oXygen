@@ -1,7 +1,6 @@
 #include "EqualizerModule.h"
 #include "../GUI/EqualizerEditor.h"
 #include <cmath>
-#include <limits>
 
 namespace oxygen
 {
@@ -13,7 +12,7 @@ namespace oxygen
         for (int i = 0; i < NumBands; ++i)
         {
             filters.push_back(std::make_unique<Filter>());
-            lastGains[i] = std::numeric_limits<float>::quiet_NaN();
+            gainParameters[(size_t) i] = apvts.getRawParameterValue("Gain" + juce::String(i));
             smoothedGains[(size_t) i].setCurrentAndTargetValue(0.0f);
         }
     }
@@ -54,19 +53,38 @@ namespace oxygen
         spec.numChannels = getTotalNumOutputChannels();
 
         for (auto& filter : filters)
-        {
             filter->prepare(spec);
+        preparedSampleRate = sampleRate;
+        for (auto& gain : smoothedGains)
+            gain.reset(sampleRate, parameterSmoothingSeconds);
+        reset();
+    }
+
+    void EqualizerModule::reset()
+    {
+        for (auto& filter : filters)
             filter->reset();
-        }
-
-        for (int i = 0; i < NumBands; ++i)
+        bandNeedsProcessing.fill(false);
+        samplesUntilUpdate = 0;
+        for (int band = 0; band < NumBands; ++band)
         {
-            smoothedGains[(size_t) i].reset(sampleRate, parameterSmoothingSeconds);
-            smoothedGains[(size_t) i].setCurrentAndTargetValue(apvts.getRawParameterValue("Gain" + juce::String(i))->load());
+            const auto i = (size_t) band;
+            const float gainDb = gainParameters[i]->load();
+            smoothedGains[i].setCurrentAndTargetValue(gainDb);
+            setBandGain(band, gainDb);
         }
+    }
 
-        lastSampleRate = 0.0;
-        updateFilters(samplesPerBlock);
+    void EqualizerModule::setBandGain(int band, float gainDb)
+    {
+        const auto i = (size_t) band;
+        const auto frequency = juce::jmin(Frequencies[band], (float) preparedSampleRate * 0.45f);
+        *filters[i]->state = juce::dsp::IIR::ArrayCoefficients<float>::makePeakFilter(
+            preparedSampleRate, frequency, BandQValues[i], juce::Decibels::decibelsToGain(gainDb));
+        lastGains[i] = gainDb;
+        // A freshly reset unity bell has zero residual state. After a band
+        // has coloured audio, keep running it so a return to unity decays naturally.
+        bandNeedsProcessing[i] |= gainDb != 0.0f;
     }
 
     void EqualizerModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -74,49 +92,42 @@ namespace oxygen
         if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
             return;
 
-        updateFilters(buffer.getNumSamples());
-
-        juce::dsp::AudioBlock<float> block(buffer);
-        juce::dsp::ProcessContextReplacing<float> context(block);
-
-        // Process serially
-        for (auto& filter : filters)
-            filter->process(context);
-    }
-
-    void EqualizerModule::updateFilters(int numSamples)
-    {
-        const auto currentSampleRate = getSampleRate();
-        if (currentSampleRate <= 0.0)
-            return;
-
-        const bool sampleRateChanged = std::abs(currentSampleRate - lastSampleRate) > 1.0e-6;
-        const float maxFreq = (float) currentSampleRate * 0.45f;
-        if (maxFreq <= 20.0f)
-            return;
-
-        for (int i = 0; i < NumBands; ++i)
+        bool moving = false;
+        for (size_t i = 0; i < smoothedGains.size(); ++i)
         {
-            auto& smoothedGain = smoothedGains[(size_t) i];
-            smoothedGain.setTargetValue(apvts.getRawParameterValue("Gain" + juce::String(i))->load());
-            const float gainDb = (numSamples > 0)
-                               ? smoothedGain.skip(numSamples)
-                               : smoothedGain.getCurrentValue();
-
-            // Optimization: Only update if changed (epsilon check)
-            if (sampleRateChanged || !std::isfinite(lastGains[i]) || std::abs(gainDb - lastGains[i]) > 0.0025f)
-            {
-                lastGains[i] = gainDb;
-                const float gain = std::isfinite(gainDb) ? juce::Decibels::decibelsToGain(gainDb) : 1.0f;
-                const float q = BandQValues[(size_t) i];
-                const float safeFreq = juce::jlimit(20.0f, maxFreq, Frequencies[i]);
-
-                auto coeffs = juce::dsp::IIR::ArrayCoefficients<float>::makePeakFilter(currentSampleRate, safeFreq, q, gain);
-                *filters[i]->state = coeffs;
-            }
+            smoothedGains[i].setTargetValue(gainParameters[i]->load());
+            moving |= smoothedGains[i].isSmoothing();
         }
 
-        lastSampleRate = currentSampleRate;
+        juce::dsp::AudioBlock<float> block(buffer);
+        // Keep the control clock continuous between callbacks. Static settings can
+        // process the entire block in one pass through each filter.
+        for (int offset = 0; offset < buffer.getNumSamples();)
+        {
+            if (moving && samplesUntilUpdate == 0)
+            {
+                moving = false;
+                for (int band = 0; band < NumBands; ++band)
+                {
+                    auto& gain = smoothedGains[(size_t) band];
+                    const float gainDb = gain.skip(controlInterval);
+                    if (gainDb != lastGains[(size_t) band])
+                        setBandGain(band, gainDb);
+                    moving |= gain.isSmoothing();
+                }
+            }
+            if (samplesUntilUpdate == 0)
+                samplesUntilUpdate = controlInterval;
+            const int remaining = buffer.getNumSamples() - offset;
+            const int count = moving ? juce::jmin(remaining, samplesUntilUpdate) : remaining;
+            auto portion = block.getSubBlock((size_t) offset, (size_t) count);
+            juce::dsp::ProcessContextReplacing<float> context(portion);
+            for (size_t i = 0; i < filters.size(); ++i)
+                if (bandNeedsProcessing[i])
+                    filters[i]->process(context);
+            samplesUntilUpdate = (samplesUntilUpdate + controlInterval - count % controlInterval) % controlInterval;
+            offset += count;
+        }
     }
 
     juce::AudioProcessorEditor* EqualizerModule::createEditor()

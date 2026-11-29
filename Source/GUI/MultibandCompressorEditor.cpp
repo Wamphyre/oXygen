@@ -3,150 +3,86 @@
 
 namespace oxygen
 {
-    MultibandCompressorEditor::MultibandCompressorEditor(MultibandCompressorModule& p, juce::AudioProcessorValueTreeState& vts)
-        : AudioProcessorEditor(&p), audioProcessor(p), apvts(vts)
+    namespace
     {
-        const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
-        // const char* paramNames[] = { "Thresh", "Ratio", "Attack", "Release", "Gain" };
-
-        for (int i = 0; i < 4; ++i)
-        {
-            auto& band = bands[(size_t) i];
-            juce::String prefix = bandNames[i];
-
-            auto setupSlider = [&](std::unique_ptr<juce::Slider>& slider, std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>& att, juce::String paramID)
-            {
-                slider = std::make_unique<juce::Slider>();
-                slider->setSliderStyle(juce::Slider::LinearVertical);
-                slider->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-                
-                slider->setColour(juce::Slider::thumbColourId, oxygen::Theme::Colors::Primary);
-                slider->setColour(juce::Slider::trackColourId, oxygen::Theme::Colors::OnSurfaceVariant.withAlpha(0.2f));
-                slider->setColour(juce::Slider::backgroundColourId, oxygen::Theme::Colors::SurfaceVariant.darker(0.2f));
-                
-                slider->setPopupDisplayEnabled(true, true, nullptr); // Feedback
-                
-                addAndMakeVisible(slider.get());
-                att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, paramID, *slider);
-            };
-
-            setupSlider(band.thresh, band.threshAtt, prefix + "Thresh");
-            // setupSlider(band.ratio, band.ratioAtt, prefix + "Ratio");
-            // setupSlider(band.attack, band.attackAtt, prefix + "Attack");
-            // setupSlider(band.release, band.releaseAtt, prefix + "Release");
-            setupSlider(band.gain, band.gainAtt, prefix + "Gain");
-        }
-
-        // Crossovers
-        auto setupXover = [&](std::unique_ptr<juce::Slider>& slider, std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>& att, juce::String paramID)
-        {
-            slider = std::make_unique<juce::Slider>();
-            slider->setSliderStyle(juce::Slider::LinearHorizontal);
-            slider->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-            slider->setColour(juce::Slider::thumbColourId, oxygen::Theme::Colors::Secondary);
-            slider->setColour(juce::Slider::trackColourId, oxygen::Theme::Colors::OnSurfaceVariant.withAlpha(0.2f));
-            addAndMakeVisible(slider.get());
-            att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, paramID, *slider);
-        };
-
-        setupXover(lowMidX, lowMidXAtt, "LowMidX");
-        setupXover(midHighX, midHighXAtt, "MidHighX");
-        setupXover(highX, highXAtt, "HighX");
-
-        setSize(700, 170);
+        constexpr const char* bandIDs[] { "Low", "LowMid", "HighMid", "High" };
+        constexpr const char* bandLabels[] { "Low", "Low-mid", "High-mid", "High" };
+        constexpr const char* controlIDs[] { "Thresh", "Ratio", "Attack", "Release", "Knee", "Gain", "Mix" };
+        constexpr const char* columnLabels[] { "Threshold", "Ratio", "Attack", "Release", "Knee", "Makeup", "Wet mix" };
+        constexpr const char* units[] { " dB", ":1", " ms", " ms", " dB", " dB", "%" };
+        constexpr int labelWidth = 58, crossoverHeight = 28, headingHeight = 20, rowHeight = 29;
     }
 
-    MultibandCompressorEditor::~MultibandCompressorEditor()
+    MultibandCompressorEditor::MultibandCompressorEditor(MultibandCompressorModule& processor,
+                                                          juce::AudioProcessorValueTreeState& state)
+        : AudioProcessorEditor(&processor)
     {
+        auto attachSlider = [&](Control& control, const juce::String& id, const juce::String& suffix)
+        {
+            auto& slider = control.slider;
+            slider.setName(state.getParameter(id)->getName(64));
+            slider.setTooltip(slider.getName());
+            slider.setSliderStyle(juce::Slider::LinearBar);
+            slider.setColour(juce::Slider::trackColourId, Theme::Colors::Primary.withAlpha(0.27f));
+            slider.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 64, 22);
+            addAndMakeVisible(slider);
+            control.attachment = std::make_unique<SliderAttachment>(state, id, slider);
+            slider.setTextValueSuffix(suffix);
+        };
+        for (size_t i = 0; i < bands.size(); ++i)
+            for (size_t j = 0; j < bands[i].size(); ++j)
+                attachSlider(bands[i][j], juce::String(bandIDs[i]) + controlIDs[j], units[j]);
+        constexpr const char* crossoverIDs[] { "LowMidX", "MidHighX", "HighX" };
+        for (size_t i = 0; i < crossovers.size(); ++i)
+            attachSlider(crossovers[i], crossoverIDs[i], " Hz");
+
+        detector.setName("Level detector");
+        detector.setTooltip("Level detector for all bands");
+        detector.addItemList({ "Hybrid", "Peak", "RMS" }, 1);
+        addAndMakeVisible(detector);
+        detectorAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            state, "Detector", detector);
+        setSize(700, 178);
     }
 
     void MultibandCompressorEditor::paint(juce::Graphics& g)
     {
-        g.setColour(oxygen::Theme::Colors::OnSurfaceVariant);
-        g.setFont(oxygen::Theme::Fonts::getBody().withHeight(11.0f)); // Smaller font
+        auto area = getLocalBounds().reduced(4);
+        auto top = area.removeFromTop(crossoverHeight);
+        g.setFont(Theme::Fonts::getBody().withHeight(11.0f));
+        g.setColour(Theme::Colors::OnSurfaceVariant);
+        g.drawText("Xovers", top.removeFromLeft(labelWidth), juce::Justification::centredLeft);
+        top.removeFromRight(94);
+        g.drawText("Detector", top.removeFromRight(58), juce::Justification::centredRight);
 
-        auto bounds = getLocalBounds().toFloat();
-        auto xoverArea = bounds.removeFromTop(30); // Compact Xover
-        
-        // Crossover Label
-        g.drawText("Xovers", xoverArea.removeFromLeft(50), juce::Justification::centredLeft, false);
-
-        float bandWidth = bounds.getWidth() / 4.0f;
-        const char* bandNames[] = { "LOW", "L-MID", "H-MID", "HIGH" };
-        for (int i = 0; i < 4; ++i)
-        {
-            auto bandArea = bounds.removeFromLeft(bandWidth);
-            
-            // Band Background (Alternating slightly for visibility)
-            if (i % 2 == 0)
-            {
-                g.setColour(oxygen::Theme::Colors::SurfaceVariant.withAlpha(0.05f));
-                g.fillRect(bandArea);
-            }
-
-            // Band Header
-            g.setColour(oxygen::Theme::Colors::Secondary);
-            g.drawText(bandNames[i], bandArea.removeFromTop(15), juce::Justification::centred, false);
-            
-            // Separator
-            g.setColour(oxygen::Theme::Colors::OnSurfaceVariant.withAlpha(0.1f));
-            g.drawVerticalLine((int)bounds.getX(), bandArea.getY(), bandArea.getBottom());
-
-            // Control Labels (Bottom)
-             const char* visibleLabels[] = { "TH", "GN" };
-             auto labelArea = bandArea.removeFromBottom(12);
-             float sliderWidth = bandArea.getWidth() / 2.0f;
-             
-             g.setColour(oxygen::Theme::Colors::OnSurfaceVariant); // Ensure color is set
-
-             for (int j = 0; j < 2; ++j)
-             {
-                  g.drawText(visibleLabels[j], labelArea.removeFromLeft(sliderWidth), juce::Justification::centred, false);
-             }
-        }
+        auto columns = area.removeFromTop(headingHeight);
+        columns.removeFromLeft(labelWidth);
+        const int width = columns.getWidth() / static_cast<int>(bands.front().size());
+        for (const auto* label : columnLabels)
+            g.drawText(label, columns.removeFromLeft(width), juce::Justification::centred);
+        for (const auto* label : bandLabels)
+            g.drawText(label, area.removeFromTop(rowHeight).removeFromLeft(labelWidth),
+                       juce::Justification::centredLeft);
     }
 
     void MultibandCompressorEditor::resized()
     {
-        auto bounds = getLocalBounds();
-        auto xoverArea = bounds.removeFromTop(30);
-        
-        // Layout Crossovers
-        xoverArea.removeFromLeft(50); // Label space
-        int xoverWidth = xoverArea.getWidth() / 3;
-        
-        // Compact Xovers
-        lowMidX->setBounds(xoverArea.removeFromLeft(xoverWidth).reduced(2));
-        midHighX->setBounds(xoverArea.removeFromLeft(xoverWidth).reduced(2));
-        highX->setBounds(xoverArea.reduced(2));
-
-        // Layout Bands
-        float bandWidth = bounds.getWidth() / 4.0f;
-        
-        for (int i = 0; i < 4; ++i)
+        auto area = getLocalBounds().reduced(4);
+        auto top = area.removeFromTop(crossoverHeight);
+        top.removeFromLeft(labelWidth);
+        detector.setBounds(top.removeFromRight(94).reduced(3, 2));
+        top.removeFromRight(58);
+        const int crossoverWidth = top.getWidth() / static_cast<int>(crossovers.size());
+        for (auto& control : crossovers)
+            control.slider.setBounds(top.removeFromLeft(crossoverWidth).reduced(2));
+        area.removeFromTop(headingHeight);
+        for (auto& band : bands)
         {
-            auto bandArea = bounds.removeFromLeft((int)bandWidth);
-            bandArea.removeFromTop(15); // Header
-            bandArea.removeFromBottom(12); // Labels
-            
-            float sliderWidth = bandArea.getWidth() / 2.0f;
-            
-            auto& band = bands[(size_t) i];
-            
-            // Compact sliders (reduced margins)
-            if (band.thresh) band.thresh->setBounds(bandArea.removeFromLeft((int)sliderWidth).reduced(5, 0));
-            // if (band.ratio) band.ratio->setBounds(bandArea.removeFromLeft((int)sliderWidth).reduced(1, 0));
-            // if (band.attack) band.attack->setBounds(bandArea.removeFromLeft((int)sliderWidth).reduced(1, 0));
-            // if (band.release) band.release->setBounds(bandArea.removeFromLeft((int)sliderWidth).reduced(1, 0));
-            if (band.gain) band.gain->setBounds(bandArea.reduced(5, 0));
-            
-            // Enable value popups on hover/drag for feedback
-            auto configSlider = [](juce::Slider* s) {
-                if(s) s->setPopupDisplayEnabled(true, true, nullptr);
-            };
-            configSlider(band.thresh.get());
-            configSlider(band.ratio.get());
-            // ... apply to all (doing in loop or helper would be cleaner but resizing is where we have easy access)
+            auto row = area.removeFromTop(rowHeight);
+            row.removeFromLeft(labelWidth);
+            const int width = row.getWidth() / static_cast<int>(band.size());
+            for (auto& control : band)
+                control.slider.setBounds(row.removeFromLeft(width).reduced(2, 3));
         }
     }
 }

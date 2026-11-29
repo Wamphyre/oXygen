@@ -26,6 +26,14 @@ inline void applyParametersToModule(juce::AudioProcessor* processor, const Maste
     }
     else if (auto* dynamicEqModule = dynamic_cast<oxygen::DynamicEqModule*>(processor))
     {
+        setParameter(dynamicEqModule->apvts, "Response", 0.0f);
+        const std::array<juce::String, 4> bandNames { "Low", "LowMid", "HighMid", "High" };
+        for (size_t i = 0; i < bandNames.size(); ++i)
+        {
+            setParameter(dynamicEqModule->apvts, bandNames[i] + "Frequency", DynamicEqModule::CenterFrequencies[i]);
+            setParameter(dynamicEqModule->apvts, bandNames[i] + "Q", DynamicEqModule::BandQValues[i]);
+            setParameter(dynamicEqModule->apvts, bandNames[i] + "Direction", 0.0f);
+        }
         setParameter(dynamicEqModule->apvts, "LowThresh", params.dynamicEqThresholds[0]);
         setParameter(dynamicEqModule->apvts, "LowRange", params.dynamicEqRanges[0]);
         setParameter(dynamicEqModule->apvts, "LowMidThresh", params.dynamicEqThresholds[1]);
@@ -37,6 +45,12 @@ inline void applyParametersToModule(juce::AudioProcessor* processor, const Maste
     }
     else if (auto* compModule = dynamic_cast<oxygen::MultibandCompressorModule*>(processor))
     {
+        setParameter(compModule->apvts, "Detector", 0.0f);
+        for (const auto* name : { "Low", "LowMid", "HighMid", "High" })
+        {
+            setParameter(compModule->apvts, juce::String(name) + "Mix", 100.0f);
+            setParameter(compModule->apvts, juce::String(name) + "Knee", 4.5f);
+        }
         setParameter(compModule->apvts, "LowMidX", params.lowMidX);
         setParameter(compModule->apvts, "MidHighX", params.midHighX);
         setParameter(compModule->apvts, "HighX", params.highX);
@@ -67,6 +81,9 @@ inline void applyParametersToModule(juce::AudioProcessor* processor, const Maste
     }
     else if (auto* imagerModule = dynamic_cast<oxygen::StereoImagerModule*>(processor))
     {
+        setParameter(imagerModule->apvts, "WidthMode", 0.0f);
+        setParameter(imagerModule->apvts, "StereoizeDelay", 6.0f);
+        setParameter(imagerModule->apvts, "Stereoize", 0.0f);
         setParameter(imagerModule->apvts, "LowMidX", params.lowMidX);
         setParameter(imagerModule->apvts, "MidHighX", params.midHighX);
         setParameter(imagerModule->apvts, "HighX", params.highX);
@@ -82,6 +99,7 @@ inline void applyParametersToModule(juce::AudioProcessor* processor, const Maste
     }
     else if (auto* maxModule = dynamic_cast<oxygen::MaximizerModule*>(processor))
     {
+        setParameter(maxModule->apvts, "SoftClip", 0.0f);
         setParameter(maxModule->apvts, "Threshold", params.maximizerThreshold);
         setParameter(maxModule->apvts, "Ceiling", params.maximizerCeiling);
         setParameter(maxModule->apvts, "Release", params.maximizerRelease);

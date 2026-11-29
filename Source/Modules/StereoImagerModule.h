@@ -15,6 +15,12 @@ namespace oxygen
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override;
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
+        void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override { resetOnResume = true; }
+        void processBlockBypassed(juce::AudioBuffer<double>&, juce::MidiBuffer&) override { resetOnResume = true; }
+        void reset() override;
+
+        static constexpr double maxStereoizeDelaySeconds = 0.020;
+        double getTailLengthSeconds() const override { return maxStereoizeDelaySeconds; }
 
         bool hasEditor() const override { return true; }
         juce::AudioProcessorEditor* createEditor() override;
@@ -26,26 +32,25 @@ namespace oxygen
 
     private:
 
-        // Crossovers (same structure as Multiband Compressor)
         dsp::FourBandCrossover<float> crossover;
-
-        // Temporary buffers for bands
-        juce::AudioBuffer<float> bufferLow;
-        juce::AudioBuffer<float> bufferLowMid;
-        juce::AudioBuffer<float> bufferHighMid;
-        juce::AudioBuffer<float> bufferHigh;
-
-        void updateParameters();
+        std::array<std::atomic<float>*, 4> widthControls;
         struct WidthState
         {
-            double l2 = 0.0, r2 = 0.0, lr = 0.0, mid2 = 0.0, side2 = 0.0;
-            float sideGain = 1.0f, midGain = 1.0f;
+            double l2 = 0.0, r2 = 0.0, lr = 0.0;
+            float sideGain = 1.0f, midGain = 1.0f, addedSideGain = 0.0f;
         };
         std::array<WidthState, 4> widthStates;
-        double detectorCoefficient = 0.0;
-        float gainCoefficient = 0.0f;
-        void processBand(juce::AudioBuffer<float>& bandBuffer, float width,
-                         WidthState& state, int numSamples);
+        std::vector<std::array<float, 5>> midDelay;
+        juce::SmoothedValue<float> broadbandMix, broadbandWidth, broadbandSend;
+        int delayPosition = 0;
+        bool resetOnResume = false;
+        double processingRate = 44100.0;
+        juce::SmoothedValue<float> delaySamples;
+        double detectorStep = 0.0;
+        float gainStep = 0.0f;
+        void updateCrossovers();
+        void processBand(WidthState&, bool direct, float requestedScale, float stereoize,
+                         float& left, float& right, float delayedMid);
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StereoImagerModule)
     };

@@ -2,13 +2,32 @@
 #include "../Source/AI/MasteringParameterApplier.h"
 #include "../Source/DSP/SlidingMinimum.h"
 #include "../Source/DSP/EqResponseFit.h"
+#include "../Source/DSP/ProgramLoudness.h"
 #include <chrono>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 
 void runAssistantWorkflowTests();
+void runMasteringAuditTests();
+void measureAssistantRenders(const juce::File&, const juce::File&, const juce::File&, bool automaticTarget);
+void runCaptureAndReferenceTests();
+void testLegacyRackState();
+void testRackWorkerRestart();
+void runRackParameterTests();
+void runModuleQATests();
+void runOptionalRackTests();
+void runRestorationModuleTests();
+void runSpectralModuleTests();
+void runVintageModuleTests();
+void runExciterTests();
+void runMasterRebalanceTests();
+void exportOptionalModuleStates(const juce::File& directory);
 void runAssistantCancellationTests();
+void runDynamicsBenchmark();
+void runDynamicsReferenceTests();
+void runDynamicEqReferenceTests();
+void runMaximizerReferenceTests();
 
 namespace
 {
@@ -178,6 +197,59 @@ void testBlockSizes()
     }
     std::cout << "PASS variable blocks and float/double paths\n";
 }
+void testAutomationTiming()
+{
+    auto input = signal(48000.0, 2, 0.2);
+    const auto automated = [&](int blockSize)
+    {
+        auto output = input;
+        oxygen::EqualizerModule eq;
+        oxygen::GainModule gain;
+        prepare(eq, 48000.0, 2);
+        prepare(gain, 48000.0, 2);
+        juce::MidiBuffer midi;
+        constexpr int event = 2021;
+        for (int offset = 0; offset < output.getNumSamples();)
+        {
+            if (offset == event)
+            {
+                set(eq.apvts, "Gain8", 10.0f);
+                auto* trim = dynamic_cast<juce::RangedAudioParameter*>(gain.getParameters()[0]);
+                trim->setValueNotifyingHost(trim->convertTo0to1(0.35f));
+            }
+            const int end = offset < event ? event : output.getNumSamples();
+            const int count = juce::jmin(blockSize, end - offset);
+            juce::AudioBuffer<float> section(output.getArrayOfWritePointers(), 2, offset, count);
+            eq.processBlock(section, midi);
+            gain.processBlock(section, midi);
+            offset += count;
+        }
+        return output;
+    };
+    require(difference(automated(7), automated(1024)) < 3.0e-6f, "EQ or trim automation depends on host block size");
+}
+
+void testProgramLoudness()
+{
+    for (const int rate : { 44100, 48000, 96000 })
+    {
+        juce::AudioBuffer<float> tone(2, 4 * rate);
+        for (int n = 0; n < tone.getNumSamples(); ++n)
+        {
+            const auto value = (float) (0.1 * std::sin(juce::MathConstants<double>::twoPi * 997.0 * n / rate));
+            for (int ch = 0; ch < 2; ++ch)
+                tone.setSample(ch, n, value);
+        }
+        const auto [integrated, shortTerm] = oxygen::dsp::measureProgramLoudness(tone, rate, [] {});
+        require(std::abs(integrated + 20.0f) < 0.08f && std::abs(shortTerm + 20.0f) < 0.08f,
+                "Dual-mono 997 Hz reference differs from -20 LUFS");
+        tone.clear(1, 0, tone.getNumSamples());
+        const auto mono = oxygen::dsp::measureProgramLoudness(tone, rate, [] {});
+        require(std::abs(integrated - mono.first - 3.0103f) < 0.001f, "Loudness channel energy sum");
+        tone.applyGain(0.001f);
+        require(oxygen::dsp::measureProgramLoudness(tone, rate, [] {}).first == -100.0f, "Absolute loudness gate");
+    }
+}
 void testLimiterSafety()
 {
     for (double rate : { 44100.0, 48000.0, 96000.0 })
@@ -248,6 +320,25 @@ void testAssistant()
     std::cout << "Reference tonal RMS error: " << before << " -> " << after << " dB\n";
     require(after < before * 0.65, "Reference matching does not improve measured tone");
 
+    const auto half = engine.matchReference(source, 48000.0, reference, 48000.0, {}, 0.5f);
+    const auto zero = engine.matchReference(source, 48000.0, reference, 48000.0, {}, 0.0f);
+    for (size_t i = 0; i < params.eqBandGains.size(); ++i)
+    {
+        require(std::abs(half.eqBandGains[i] - 0.5f * params.eqBandGains[i]) < 0.001f,
+                "Reference EQ amount did not scale the fitted dB curve");
+        require(zero.eqBandGains[i] == 0.0f, "0% reference EQ should be flat");
+    }
+
+    const auto smooth = engine.matchReference(source, 48000.0, reference, 48000.0, {}, 1.0f, 2.0f);
+    const auto curveVariation = [](const auto& gains)
+    {
+        float variation = 0.0f;
+        for (size_t i = 1; i < gains.size(); ++i)
+            variation += std::abs(gains[i] - gains[i - 1]);
+        return variation;
+    };
+    require(curveVariation(smooth.eqBandGains) < curveVariation(params.eqBandGains),
+            "Reference smoothing failed to reduce variation in the correction curve");
     auto quieterReference = reference;
     quieterReference.applyGain(0.25f);
     const auto identical = engine.matchReference(reference, 48000.0, quieterReference, 48000.0);
@@ -257,6 +348,19 @@ void testAssistant()
     source.applyGain(0.2f);
     const auto suggestion = engine.predict(source, 48000.0, { oxygen::AssistantGenre::Pop, oxygen::ArtisticDirection::Balanced });
     require(suggestion.usedAnalysis && suggestion.maximizerThreshold < -8.0f, "Quiet source retains fixed gain cap");
+    oxygen::AssistantContext target;
+    target.genre = oxygen::AssistantGenre::Pop;
+    target.targetLufs = -23.0f;
+    const auto quiet = engine.predict(source, 48000.0, target);
+    target.targetLufs = -17.0f;
+    const auto loud = engine.predict(source, 48000.0, target);
+    require(quiet.previewLufs && loud.previewLufs && std::abs(*quiet.previewLufs + 23.0f) <= 0.5f
+            && std::abs(*loud.previewLufs + 17.0f) <= 0.5f, "Post-limiter preview missed a reachable target");
+    const auto netDrive = [](const oxygen::MasteringParameters& settings)
+    {
+        return juce::Decibels::gainToDecibels(settings.outputGain) - settings.maximizerThreshold;
+    };
+    require(std::abs(netDrive(loud) - netDrive(quiet) - 6.0f) < 0.05f, "Custom LUFS targets lost their gain spacing");
     auto output = source;
     std::array<std::unique_ptr<juce::AudioProcessor>, 6> rack {
         std::make_unique<oxygen::EqualizerModule>(), std::make_unique<oxygen::DynamicEqModule>(),
@@ -325,7 +429,59 @@ int main(int argc, char** argv)
    #endif
     juce::ScopedJuceInitialiser_GUI init;
     juce::ScopedNoDenormals noDenormals;
-    try { if (workflow) { runAssistantWorkflowTests(); return 0; } if (argc > 1 && std::string(argv[1]) == "--benchmark") { benchmarkMinimum(); return 0; } testMinimum(); testCrossovers(); testBlockSizes(); testLimiterSafety(); testAssistant(); runAssistantCancellationTests(); }
+    try
+    {
+        if ((argc == 5 || (argc == 6 && std::string(argv[5]) == "--auto"))
+            && std::string(argv[1]) == "--render-assistants")
+        {
+            const auto current = juce::File::getCurrentWorkingDirectory();
+            measureAssistantRenders(current.getChildFile(argv[2]), current.getChildFile(argv[3]), current.getChildFile(argv[4]), argc == 6);
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--export-module-states")
+        {
+            exportOptionalModuleStates(juce::File::getCurrentWorkingDirectory().getChildFile(argv[2]));
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--optional")
+        {
+            runOptionalRackTests();
+            runRestorationModuleTests();
+            runSpectralModuleTests();
+            runVintageModuleTests();
+            runExciterTests();
+            runMasterRebalanceTests();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--module-qa")
+        {
+            runModuleQATests();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--mastering-audit")
+        {
+            runCaptureAndReferenceTests();
+            runMasteringAuditTests();
+            return 0;
+        }
+        if (workflow) { runAssistantWorkflowTests(); return 0; }
+        if (argc > 1 && std::string(argv[1]) == "--benchmark") { benchmarkMinimum(); return 0; }
+        if (argc > 1 && std::string(argv[1]) == "--benchmark-dynamics") { runDynamicsBenchmark(); return 0; }
+        runRackParameterTests();
+        testRackWorkerRestart();
+        testLegacyRackState();
+        testMinimum();
+        testCrossovers();
+        testBlockSizes();
+        testAutomationTiming();
+        testProgramLoudness();
+        testLimiterSafety();
+        runDynamicEqReferenceTests();
+        runDynamicsReferenceTests();
+        runMaximizerReferenceTests();
+        testAssistant();
+        runAssistantCancellationTests();
+    }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return 0;
 }

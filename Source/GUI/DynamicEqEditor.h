@@ -10,24 +10,26 @@ namespace oxygen
     {
     public:
         DynamicEqEditor(DynamicEqModule&, juce::AudioProcessorValueTreeState&);
-        ~DynamicEqEditor() override;
-
         void paint(juce::Graphics&) override;
         void resized() override;
 
     private:
-        DynamicEqModule& audioProcessor;
-        juce::AudioProcessorValueTreeState& apvts;
+        struct Control
+        {
+            juce::Slider slider;
+            std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+        };
 
         struct BandControls
         {
-            std::unique_ptr<juce::Slider> threshold;
-            std::unique_ptr<juce::Slider> range;
-            std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> thresholdAttachment;
-            std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rangeAttachment;
+            std::array<Control, 4> sliders;
+            juce::ComboBox direction;
+            std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> directionAttachment;
         };
 
         std::array<BandControls, DynamicEqModule::NumBands> bands;
+        juce::ComboBox response;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> responseAttachment;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DynamicEqEditor)
     };

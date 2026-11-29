@@ -5,32 +5,25 @@
 
 namespace oxygen
 {
-
     class StereoImagerEditor : public juce::AudioProcessorEditor
     {
     public:
         StereoImagerEditor(StereoImagerModule&, juce::AudioProcessorValueTreeState&);
-        ~StereoImagerEditor() override;
-
         void paint(juce::Graphics&) override;
         void resized() override;
 
     private:
-        StereoImagerModule& audioProcessor;
-        juce::AudioProcessorValueTreeState& apvts;
-
-        juce::Slider lowWidthSlider;
-        juce::Slider lowMidWidthSlider;
-        juce::Slider highMidWidthSlider;
-        juce::Slider highWidthSlider;
-
         using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
-        std::unique_ptr<SliderAttachment> lowAttachment;
-        std::unique_ptr<SliderAttachment> lowMidAttachment;
-        std::unique_ptr<SliderAttachment> highMidAttachment;
-        std::unique_ptr<SliderAttachment> highAttachment;
+        struct Control
+        {
+            juce::Slider slider;
+            std::unique_ptr<SliderAttachment> attachment;
+        };
+        std::array<Control, 3> crossovers;
+        std::array<Control, 6> controls;
+        juce::ComboBox widthMode;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StereoImagerEditor)
     };
-
 }

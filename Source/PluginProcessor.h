@@ -3,13 +3,14 @@
 #include <JuceHeader.h>
 #include "AI/InferenceEngine.h"
 #include "GUI/AudioBufferQueue.h"
+#include <array>
 #include <functional>
 #include <vector>
 
 //==============================================================================
 /**
 */
-class OxygenAudioProcessor  : public juce::AudioProcessor
+class OxygenAudioProcessor  : public juce::AudioProcessor, private juce::AsyncUpdater
 {
 public:
     OxygenAudioProcessor();
@@ -25,12 +26,16 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override;
+    void setNonRealtime(bool offline) noexcept override;
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     bool supportsDoublePrecisionProcessing() const override { return true; }
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     void processBlock (juce::AudioBuffer<double>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<double>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override;
@@ -61,6 +66,28 @@ private:
     // AI Engine
     std::unique_ptr<oxygen::InferenceEngine> inferenceEngine;
 
+    struct RenderOrder
+    {
+        std::vector<juce::AudioProcessor*> nodes;
+        size_t count = 0;
+        unsigned revision = 0;
+        int latency = 0;
+        auto begin() const { return nodes.begin(); }
+        auto end() const { return begin() + (std::ptrdiff_t) count; }
+    };
+    RenderOrder requestedOrder, renderOrder, previousRenderOrder;
+    juce::SpinLock orderLock;
+    juce::AudioBuffer<float> rackScratch;
+    juce::AudioBuffer<double> dryHistory, bypassScratch;
+    int dryPosition = 0;
+    int restartSamples = 0;
+    bool hostWasBypassed = false;
+    juce::LinearSmoothedValue<double> hostWet;
+    template <typename Sample> void processAudio(juce::AudioBuffer<Sample>&, juce::MidiBuffer&, bool bypassed);
+    template <typename Sample> void advanceDryHistory(const juce::AudioBuffer<Sample>&, bool renderDry);
+    void resetRackHistory();
+    void refreshRenderOrder();
+    void processRack(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
     void initialiseGraph();
     void updateGraphConnections();
     
@@ -70,27 +97,41 @@ public:
     // Module Management
     void moveModuleUp(int index);
     void moveModuleDown(int index);
-    const std::vector<juce::AudioProcessorGraph::Node::Ptr>& getModuleNodes() const { return moduleNodes; }
+    using RackNodes = std::vector<juce::AudioProcessorGraph::Node::Ptr>;
+    RackNodes getModuleNodes() const;
+    juce::StringArray getAvailableModules() const;
+    bool insertModule(const juce::String& name);
+    bool removeModule(const juce::String& name);
 
     using AssistantCallback = std::function<void(bool, oxygen::MasteringParameters, juce::String)>;
-    void createAssistantSuggestionAsync(bool reference, AssistantCallback callback);
+    void createAssistantSuggestionAsync(bool reference, AssistantCallback callback,
+                                        oxygen::AssistantContext context = {});
     void cancelAssistantAnalysis();
     bool triggerMasterAssistant();
     bool createMasterAssistantSuggestion(oxygen::MasteringParameters& params,
-        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {});
+        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {},
+        const oxygen::AssistantContext& context = {});
     bool applyMasterAssistantSuggestion(const oxygen::MasteringParameters& params);
+    using ReferenceLoadCallback = std::function<void(bool, juce::String)>;
+    void loadReferenceAudioFileAsync(const juce::File&, ReferenceLoadCallback);
     bool loadReferenceAudioFile(const juce::File& referenceFile, juce::String& errorMessage);
     void clearLoadedReferenceAudio();
     bool hasLoadedReferenceAudio() const;
     juce::String getLoadedReferenceName() const;
     bool createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
-        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {});
+        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {}, float eqAmount = 1.0f, float smoothingOctaves = 0.0f);
     void resetAssistantAnalysisCapture();
     bool hasAssistantCapturedSignal() const;
+    double getAssistantCaptureSeconds() const;
+    static constexpr double assistantAnalysisWindowSeconds = 60.0;
     void setGraphChangedCallback(std::function<void()> callback);
 
 private:
-    std::vector<juce::AudioProcessorGraph::Node::Ptr> moduleNodes;
+    RackNodes moduleNodes, registeredNodes;
+    mutable juce::CriticalSection topologyLock;
+    bool rackPrepared = false;
+    std::atomic<double> rackTailSeconds { 0.020 };
+    void handleAsyncUpdate() override;
     
     juce::AudioProcessorGraph::Node::Ptr audioInputNode;
     juce::AudioProcessorGraph::Node::Ptr audioOutputNode;
@@ -104,12 +145,20 @@ private:
     int assistantHistoryNumValidSamples = 0;
     int assistantHistoryCapacity = 32768;
     int assistantHistoryChannels = 2;
-    float assistantCapturePeak = 0.0f;
+    int assistantSignalFramesLeft = 0;
     double assistantHistorySampleRate = 44100.0;
-    juce::AudioBuffer<float> loadedReferenceAudioBuffer;
-    mutable juce::SpinLock loadedReferenceLock;
-    double loadedReferenceSampleRate = 44100.0;
-    juce::String loadedReferenceFileName;
+    struct ReferenceRecording
+    {
+        juce::AudioBuffer<float> audio;
+        double sampleRate = 0.0;
+        juce::String name;
+    };
+    mutable juce::CriticalSection referenceLock;
+    std::shared_ptr<const ReferenceRecording> loadedReference;
+    using ReferenceRequest = std::shared_ptr<std::atomic<bool>>;
+    ReferenceRequest pendingReference;
+    ReferenceRequest beginReferenceLoad();
+    bool readAndStoreReference(const juce::File&, const ReferenceRequest&, juce::String& error);
     std::function<void()> graphChangedCallback;
     juce::ThreadPool assistantJobs { 1 };
     std::shared_ptr<std::atomic<bool>> assistantCancellation;
@@ -117,11 +166,11 @@ private:
     juce::StringArray getCurrentModuleOrder() const;
     void applyModuleOrder(const juce::StringArray& savedOrder);
     void notifyGraphChanged();
+    std::shared_ptr<const oxygen::AssistantRackState> captureAssistantRack() const;
     void applyMasteringParameters(const oxygen::MasteringParameters& params);
     juce::AudioBuffer<float> buildAssistantAnalysisBuffer(double* capturedSampleRate = nullptr);
 
-    static constexpr double assistantAnalysisWindowSeconds = 60.0;
-    static constexpr float assistantMinSignalDb = -55.0f;
+    const float assistantCaptureGate = juce::Decibels::decibelsToGain(-55.0f);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OxygenAudioProcessor)
 };

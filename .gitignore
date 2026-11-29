@@ -2,3 +2,5 @@
 /build-*/
 /releases/
 /JUCE/
+__pycache__/
+*.py[cod]

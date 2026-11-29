@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <array>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <exception>
 #include <vector>
@@ -57,7 +58,18 @@ namespace oxygen
     {
         AssistantGenre genre = AssistantGenre::Universal;
         ArtisticDirection direction = ArtisticDirection::Balanced;
+        std::optional<float> targetLufs {};
+        float referenceEqAmount = 1.0f;
+        float referenceSmoothingOctaves = 0.0f;
     };
+
+    struct AssistantModuleState
+    {
+        size_t catalogueIndex = 0;
+        std::vector<float> normalisedValues;
+        bool operator==(const AssistantModuleState&) const = default;
+    };
+    using AssistantRackState = std::vector<AssistantModuleState>;
 
     struct MasteringParameters
     {
@@ -103,6 +115,12 @@ namespace oxygen
         float maximizerRelease = 120.0f;
         int maximizerMode = 0;
 
+        float targetLufs = 0.0f;
+        std::optional<float> previewLufs {};
+        std::optional<float> previewTruePeakDb {};
+        // Captured on analysis for the live rack. Apply validates it in case
+        // an edit, host state restore or automation changed the preview inputs.
+        std::shared_ptr<const AssistantRackState> previewRack;
         bool usedAnalysis = false;
     };
 
@@ -128,12 +146,15 @@ namespace oxygen
         MasteringParameters predict(const juce::AudioBuffer<float>& recentAudio,
                                     double sampleRate,
                                     const AssistantContext& context,
-                                    const CancellationCheck& shouldCancel = {});
+                                    const CancellationCheck& shouldCancel = {},
+                                    std::shared_ptr<const AssistantRackState> rack = {});
         MasteringParameters matchReference(const juce::AudioBuffer<float>& sourceAudio,
                                            double sourceSampleRate,
                                            const juce::AudioBuffer<float>& referenceAudio,
                                            double referenceSampleRate,
-                                           const CancellationCheck& shouldCancel = {});
+                                           const CancellationCheck& shouldCancel = {},
+                                           float eqAmount = 1.0f, float smoothingOctaves = 0.0f,
+                                           std::shared_ptr<const AssistantRackState> rack = {});
 
         bool isModelLoaded() const { return modelLoaded; }
 

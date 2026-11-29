@@ -21,6 +21,7 @@ namespace oxygen
         
         // Callbacks
         std::function<void()> onHeightChanged;
+        std::function<void()> onRemove;
         std::function<void()> onMoveUp;
         std::function<void()> onMoveDown;
 
@@ -32,6 +33,7 @@ namespace oxygen
         juce::TextButton collapseButton { "^" };
         juce::TextButton upButton { "U" };
         juce::TextButton downButton { "D" };
+        juce::TextButton removeButton { "Remove" };
         juce::ComboBox modeSelector;
         
         std::unique_ptr<juce::ParameterAttachment> bypassAttachment;

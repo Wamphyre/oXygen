@@ -1,62 +1,27 @@
 #include "MultibandCompressorModule.h"
 #include "../GUI/MultibandCompressorEditor.h"
 #include <cmath>
-#include <limits>
 
 namespace oxygen
 {
     namespace
     {
-        constexpr float minCrossoverSpacingHz = 20.0f;
-        constexpr float softKneeWidthDb = 4.5f;
-
-        float computeTimeCoefficient(double sampleRate, float timeMs)
-        {
-            if (sampleRate <= 0.0 || timeMs <= 0.0f)
-                return 0.0f;
-
-            return std::exp(-1.0f / (0.001f * timeMs * (float) sampleRate));
-        }
-
-        struct CrossoverSet
-        {
-            float lowMid = 200.0f;
-            float midHigh = 2000.0f;
-            float high = 8000.0f;
-        };
-
-        CrossoverSet sanitizeCrossovers(float sampleRate, float lowMid, float midHigh, float high)
-        {
-            const float nyquist = juce::jmax(60.0f, sampleRate * 0.45f);
-            const float lowMidMax = juce::jmax(20.0f, nyquist - (2.0f * minCrossoverSpacingHz));
-
-            CrossoverSet sanitized;
-            sanitized.lowMid = juce::jlimit(20.0f, lowMidMax, lowMid);
-
-            const float midHighMin = juce::jmin(nyquist - minCrossoverSpacingHz, sanitized.lowMid + minCrossoverSpacingHz);
-            const float midHighMax = juce::jmax(midHighMin, nyquist - minCrossoverSpacingHz);
-            sanitized.midHigh = juce::jlimit(midHighMin, midHighMax, midHigh);
-
-            const float highMin = juce::jmin(nyquist, sanitized.midHigh + minCrossoverSpacingHz);
-            sanitized.high = juce::jlimit(highMin, nyquist, high);
-
-            return sanitized;
-        }
+        constexpr float defaultKneeDb = 4.5f;
+        constexpr const char* bandNames[] { "Low", "LowMid", "HighMid", "High" };
     }
 
     MultibandCompressorModule::MultibandCompressorModule()
         : MasteringModule("Multiband Comp"),
           apvts(*this, nullptr, "Parameters", createParameterLayout())
     {
-
-        for (auto& params : lastBandParams)
-            params = { std::numeric_limits<float>::quiet_NaN(),
-                       std::numeric_limits<float>::quiet_NaN(),
-                       std::numeric_limits<float>::quiet_NaN(),
-                       std::numeric_limits<float>::quiet_NaN() };
-
-        for (auto& runtimeState : bandRuntimeStates)
-            runtimeState = {};
+        for (size_t i = 0; i < controls.size(); ++i)
+        {
+            const juce::String prefix = bandNames[i];
+            controls[i] = { apvts.getRawParameterValue(prefix + "Thresh"), apvts.getRawParameterValue(prefix + "Ratio"),
+                            apvts.getRawParameterValue(prefix + "Attack"), apvts.getRawParameterValue(prefix + "Release"),
+                            apvts.getRawParameterValue(prefix + "Gain"), apvts.getRawParameterValue(prefix + "Mix"),
+                            apvts.getRawParameterValue(prefix + "Knee") };
+        }
     }
 
     MultibandCompressorModule::~MultibandCompressorModule()
@@ -76,8 +41,6 @@ namespace oxygen
             juce::NormalisableRange<float>(2000.0f, 15000.0f, 1.0f, 0.5f), 8000.0f));
 
         // Per-band parameters (Low, LowMid, HighMid, High)
-        const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
-
         for (int i = 0; i < 4; ++i)
         {
             juce::String prefix = bandNames[i];
@@ -90,211 +53,160 @@ namespace oxygen
                 juce::NormalisableRange<float>(0.1f, 100.0f, 0.1f), 10.0f));
             layout.add(std::make_unique<juce::AudioParameterFloat>(prefix + "Release", prefix + " Release",
                 juce::NormalisableRange<float>(10.0f, 1000.0f, 1.0f), 100.0f));
-            // Gain is not directly supported by dsp::Compressor as output gain, implementing simple gain
             layout.add(std::make_unique<juce::AudioParameterFloat>(prefix + "Gain", prefix + " Gain",
                 juce::NormalisableRange<float>(-24.0f, 24.0f, 0.1f), 0.0f));
         }
         layout.add(std::make_unique<juce::AudioParameterBool>("Bypass", "Bypass", false));
+
+        layout.add(std::make_unique<juce::AudioParameterChoice>("Detector", "Level detection",
+                       juce::StringArray { "Hybrid", "Peak", "RMS" }, 0));
+        for (const auto* name : bandNames)
+        {
+            const juce::String prefix = name;
+            layout.add(std::make_unique<juce::AudioParameterFloat>(prefix + "Mix", prefix + " Wet Mix",
+                           juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f));
+            layout.add(std::make_unique<juce::AudioParameterFloat>(prefix + "Knee", prefix + " Knee Width",
+                           juce::NormalisableRange<float>(0.0f, 18.0f, 0.1f), defaultKneeDb));
+        }
 
         return layout;
     }
 
     void MultibandCompressorModule::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        juce::dsp::ProcessSpec spec;
-        spec.sampleRate = sampleRate;
-        spec.maximumBlockSize = samplesPerBlock;
-        spec.numChannels = getTotalNumOutputChannels();
-
-        crossover.prepare(spec);
-
-        // Prepare buffers
-        bufferLow.setSize(spec.numChannels, samplesPerBlock);
-        bufferLowMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHighMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHigh.setSize(spec.numChannels, samplesPerBlock);
-
-        for (auto& runtimeState : bandRuntimeStates)
-            runtimeState.envelope = 0.0f;
-
-        lastSampleRate = 0.0;
-
-        updateParameters();
+        processingRate = sampleRate;
+        crossover.prepare({ sampleRate, static_cast<juce::uint32>(samplesPerBlock),
+                            static_cast<juce::uint32>(getTotalNumOutputChannels()) });
+        for (auto& band : bands)
+        {
+            band.makeup.reset(sampleRate, 0.010);
+            band.wet.reset(sampleRate, 0.010);
+        }
+        reset();
     }
 
-    void MultibandCompressorModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+    void MultibandCompressorModule::reset()
     {
-        juce::ignoreUnused(midiMessages);
-
-        if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
-            return;
-
+        crossover.reset();
+        for (size_t i = 0; i < bands.size(); ++i)
+        {
+            auto& band = bands[i];
+            band.envelope = band.meanSquare = band.heldLevel = 0.0f;
+            band.attackMs = band.releaseMs = -1.0f;
+            band.makeup.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(controls[i].gain->load()));
+            band.wet.setCurrentAndTargetValue(controls[i].mix->load() * 0.01f);
+        }
         updateParameters();
-
-        const int numChannels = buffer.getNumChannels();
-        const int numSamples = buffer.getNumSamples();
-        if (numChannels == 0 || numSamples == 0)
-            return;
-
-        // Ensure buffers are large enough (redundant if prepare called correctly, but safe)
-        if (bufferLow.getNumChannels() != numChannels || bufferLow.getNumSamples() < numSamples)
-        {
-            bufferLow.setSize(numChannels, numSamples, true, true, true);
-            bufferLowMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHighMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHigh.setSize(numChannels, numSamples, true, true, true);
-        }
-
-        // Split Bands
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            auto* inData = buffer.getReadPointer(ch);
-            auto* lowData = bufferLow.getWritePointer(ch);
-            auto* lowMidData = bufferLowMid.getWritePointer(ch);
-            auto* highMidData = bufferHighMid.getWritePointer(ch);
-            auto* highData = bufferHigh.getWritePointer(ch);
-
-            for (int i = 0; i < numSamples; ++i)
-            {
-                std::array<float, 4> bands {};
-                crossover.processSample(ch, inData[i], bands);
-                lowData[i] = bands[0];
-                lowMidData[i] = bands[1];
-                highMidData[i] = bands[2];
-                highData[i] = bands[3];
-            }
-        }
-
-        // Stereo-linked dynamics keeps the stereo image stable on asymmetric material.
-        processStereoLinkedBand(bufferLow, bandRuntimeStates[0], numSamples);
-        processStereoLinkedBand(bufferLowMid, bandRuntimeStates[1], numSamples);
-        processStereoLinkedBand(bufferHighMid, bandRuntimeStates[2], numSamples);
-        processStereoLinkedBand(bufferHigh, bandRuntimeStates[3], numSamples);
-
-        // Apply Gains and Sum back to Output
-        // Note: dsp::Compressor doesn't apply makeup gain automatically in this version?
-        // We will apply the gain parameter manually.
-
-        buffer.clear();
-
-        const float gainLow = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("LowGain")->load());
-        const float gainLowMid = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("LowMidGain")->load());
-        const float gainHighMid = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("HighMidGain")->load());
-        const float gainHigh = juce::Decibels::decibelsToGain(apvts.getRawParameterValue("HighGain")->load());
-
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            buffer.addFrom(ch, 0, bufferLow, ch, 0, numSamples, gainLow);
-            buffer.addFrom(ch, 0, bufferLowMid, ch, 0, numSamples, gainLowMid);
-            buffer.addFrom(ch, 0, bufferHighMid, ch, 0, numSamples, gainHighMid);
-            buffer.addFrom(ch, 0, bufferHigh, ch, 0, numSamples, gainHigh);
-
-            auto* out = buffer.getWritePointer(ch);
-            for (int i = 0; i < numSamples; ++i)
-            {
-                if (!std::isfinite(out[i]))
-                    out[i] = 0.0f;
-            }
-        }
     }
 
     void MultibandCompressorModule::updateParameters()
     {
-        const auto sampleRate = getSampleRate();
-        if (sampleRate <= 0.0)
-            return;
-
-        const auto crossovers = sanitizeCrossovers((float) sampleRate,
-                                                   apvts.getRawParameterValue("LowMidX")->load(),
-                                                   apvts.getRawParameterValue("MidHighX")->load(),
-                                                   apvts.getRawParameterValue("HighX")->load());
-
-        crossover.setCrossovers(crossovers.lowMid, crossovers.midHigh, crossovers.high);
-
-        const bool sampleRateChanged = std::abs(sampleRate - lastSampleRate) > 1.0e-6;
-        const char* bandNames[] = { "Low", "LowMid", "HighMid", "High" };
-
-        for (int i = 0; i < 4; ++i)
+        crossover.setCrossovers(apvts.getRawParameterValue("LowMidX")->load(),
+                                apvts.getRawParameterValue("MidHighX")->load(),
+                                apvts.getRawParameterValue("HighX")->load());
+        for (size_t i = 0; i < bands.size(); ++i)
         {
-            juce::String prefix = bandNames[i];
-            const float t = juce::jlimit(-60.0f, 0.0f, apvts.getRawParameterValue(prefix + "Thresh")->load());
-            const float r = juce::jmax(1.0f, apvts.getRawParameterValue(prefix + "Ratio")->load());
-            const float a = juce::jlimit(0.1f, 100.0f, apvts.getRawParameterValue(prefix + "Attack")->load());
-            const float rl = juce::jlimit(10.0f, 1000.0f, apvts.getRawParameterValue(prefix + "Release")->load());
-
-            if (sampleRateChanged
-                || std::abs(t - lastBandParams[i].thresh) > 0.001f
-                || std::abs(r - lastBandParams[i].ratio) > 0.001f
-                || std::abs(a - lastBandParams[i].attack) > 0.001f
-                || std::abs(rl - lastBandParams[i].release) > 0.001f)
+            auto& band = bands[i];
+            const auto& control = controls[i];
+            const float threshold = control.threshold->load();
+            const float kneeWidth = control.knee->load();
+            if (threshold != band.thresholdDb || kneeWidth != band.kneeWidthDb)
             {
-                lastBandParams[i] = { t, r, a, rl };
-                bandRuntimeStates[i].thresholdDb = t;
-                bandRuntimeStates[i].ratioInverseMinusOne = (1.0f / r) - 1.0f;
-                bandRuntimeStates[i].attackCoeff = computeTimeCoefficient(sampleRate, a);
-                bandRuntimeStates[i].releaseCoeff = computeTimeCoefficient(sampleRate, rl);
+                band.thresholdDb = threshold;
+                band.kneeWidthDb = kneeWidth;
+                band.kneeStartLevel = juce::Decibels::decibelsToGain(threshold - 0.5f * band.kneeWidthDb);
             }
+            band.slope = 1.0f / control.ratio->load() - 1.0f;
+            const float attack = control.attack->load(), release = control.release->load();
+            if (attack != band.attackMs || release != band.releaseMs)
+            {
+                // Short time settings track fine structure; longer settings
+                // integrate stereo energy. This one-pole approximation is
+                // calibrated against measured narrow-band responses.
+                const double rmsTimeMs = 0.2 * std::min({ attack, release, 100.0f });
+                band.rmsStep = static_cast<float>(-std::expm1(-1.0 / (0.001 * rmsTimeMs * processingRate)));
+            }
+            if (attack != band.attackMs)
+            {
+                band.attackMs = attack;
+                band.peakDecay = static_cast<float>(std::exp(-1.0 / (0.0015 * attack * processingRate)));
+                band.attackCoeff = static_cast<float>(std::exp(-1.0 / (0.001 * attack * processingRate)));
+            }
+            if (release != band.releaseMs)
+            {
+                band.releaseMs = release;
+                band.releaseCoeff = static_cast<float>(std::exp(-1.0 / (0.001 * release * processingRate)));
+            }
+            band.makeup.setTargetValue(juce::Decibels::decibelsToGain(control.gain->load()));
+            band.wet.setTargetValue(control.mix->load() * 0.01f);
         }
-
-        lastSampleRate = sampleRate;
     }
 
-    void MultibandCompressorModule::processStereoLinkedBand(juce::AudioBuffer<float>& bandBuffer, BandRuntimeState& state, int numSamples)
+    float MultibandCompressorModule::computeBandGain(BandRuntimeState& band, Detector mode,
+                                                      float peak, float channelPower)
     {
-        const int numChannels = bandBuffer.getNumChannels();
-        if (numChannels == 0 || numSamples == 0)
-            return;
-
-        for (int sample = 0; sample < numSamples; ++sample)
+        // Track RMS continuously so switching detectors has valid history.
+        band.meanSquare += band.rmsStep * (channelPower - band.meanSquare);
+        float level;
+        if (mode == Detector::hybrid)
         {
-            float peakDetector = 0.0f;
-            double sumSquares = 0.0;
-            for (int channel = 0; channel < numChannels; ++channel)
+            level = juce::jmax(0.72f * peak, 1.10f * std::sqrt(channelPower));
+            band.heldLevel = level;
+        }
+        else
+        {
+            // Sine-referenced RMS equals the peak amplitude of a sustained
+            // dual-mono sine once the power integrator spans several cycles.
+            const float detected = mode == Detector::rms ? std::sqrt(2.0f * band.meanSquare) : peak;
+            band.heldLevel = juce::jmax(detected, band.peakDecay * band.heldLevel);
+            level = band.heldLevel;
+        }
+
+        const float coeff = level > band.envelope ? band.attackCoeff : band.releaseCoeff;
+        band.envelope = coeff * band.envelope + (1.0f - coeff) * level;
+        float gain = 1.0f;
+        if (band.slope != 0.0f && band.envelope > band.kneeStartLevel)
+        {
+            float over = juce::Decibels::gainToDecibels(band.envelope) - band.thresholdDb;
+            if (band.kneeWidthDb > 0.0f && over < 0.5f * band.kneeWidthDb)
             {
-                const float channelSample = bandBuffer.getReadPointer(channel)[sample];
-                peakDetector = juce::jmax(peakDetector, std::abs(channelSample));
-                sumSquares += (double) channelSample * (double) channelSample;
+                const float knee = over + 0.5f * band.kneeWidthDb;
+                over = knee * knee / (2.0f * band.kneeWidthDb);
             }
+            gain = juce::Decibels::decibelsToGain(over * band.slope);
+        }
+        return band.makeup.getNextValue() * (1.0f + band.wet.getNextValue() * (gain - 1.0f));
+    }
 
-            const float rmsDetector = std::sqrt((float) (sumSquares / (double) numChannels));
-            const float detector = juce::jmax(peakDetector * 0.72f, rmsDetector * 1.10f);
-
-            const float coefficient = (detector > state.envelope) ? state.attackCoeff : state.releaseCoeff;
-            state.envelope = coefficient * state.envelope + (1.0f - coefficient) * detector;
-
-            float gain = 1.0f;
-            if (state.envelope > 0.0f)
+    void MultibandCompressorModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+    {
+        if (buffer.getNumChannels() == 0 || apvts.getRawParameterValue("Bypass")->load() > 0.5f)
+            return;
+        juce::ScopedNoDenormals noDenormals;
+        updateParameters();
+        const auto mode = static_cast<Detector>(juce::roundToInt(apvts.getRawParameterValue("Detector")->load()));
+        auto* left = buffer.getWritePointer(0);
+        auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
+        for (int n = 0; n < buffer.getNumSamples(); ++n)
+        {
+            std::array<float, 4> l, r;
+            crossover.processSample(0, std::isfinite(left[n]) ? left[n] : 0.0f, l);
+            if (right != nullptr)
+                crossover.processSample(1, std::isfinite(right[n]) ? right[n] : 0.0f, r);
+            else
+                r = l;
+            float outL = 0.0f, outR = 0.0f;
+            for (size_t i = 0; i < bands.size(); ++i)
             {
-                const float envelopeDb = juce::Decibels::gainToDecibels(state.envelope, -160.0f);
-                const float overDb = envelopeDb - state.thresholdDb;
-                float gainReductionDb = 0.0f;
-
-                if (2.0f * overDb <= -softKneeWidthDb)
-                {
-                    gainReductionDb = 0.0f;
-                }
-                else if (2.0f * std::abs(overDb) < softKneeWidthDb)
-                {
-                    const float kneeDelta = overDb + (softKneeWidthDb * 0.5f);
-                    gainReductionDb = state.ratioInverseMinusOne
-                                    * ((kneeDelta * kneeDelta) / (2.0f * softKneeWidthDb));
-                }
-                else if (overDb > 0.0f)
-                {
-                    gainReductionDb = overDb * state.ratioInverseMinusOne;
-                }
-
-                gain = juce::Decibels::decibelsToGain(gainReductionDb);
+                const float peak = juce::jmax(std::abs(l[i]), std::abs(r[i]));
+                const float power = 0.5f * (l[i] * l[i] + r[i] * r[i]);
+                const float gain = computeBandGain(bands[i], mode, peak, power);
+                outL += l[i] * gain;
+                outR += r[i] * gain;
             }
-
-            if (!std::isfinite(gain))
-                gain = 1.0f;
-
-            for (int channel = 0; channel < numChannels; ++channel)
-            {
-                auto* data = bandBuffer.getWritePointer(channel);
-                data[sample] *= gain;
-            }
+            left[n] = outL;
+            if (right != nullptr)
+                right[n] = outR;
         }
     }
 

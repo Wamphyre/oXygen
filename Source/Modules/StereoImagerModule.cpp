@@ -4,39 +4,11 @@
 
 namespace oxygen
 {
-    namespace
-    {
-        constexpr float minCrossoverSpacingHz = 20.0f;
-
-        struct CrossoverSet
-        {
-            float lowMid = 200.0f;
-            float midHigh = 2000.0f;
-            float high = 8000.0f;
-        };
-
-        CrossoverSet sanitizeCrossovers(float sampleRate, float lowMid, float midHigh, float high)
-        {
-            const float nyquist = juce::jmax(60.0f, sampleRate * 0.45f);
-            const float lowMidMax = juce::jmax(20.0f, nyquist - (2.0f * minCrossoverSpacingHz));
-
-            CrossoverSet sanitized;
-            sanitized.lowMid = juce::jlimit(20.0f, lowMidMax, lowMid);
-
-            const float midHighMin = juce::jmin(nyquist - minCrossoverSpacingHz, sanitized.lowMid + minCrossoverSpacingHz);
-            const float midHighMax = juce::jmax(midHighMin, nyquist - minCrossoverSpacingHz);
-            sanitized.midHigh = juce::jlimit(midHighMin, midHighMax, midHigh);
-
-            const float highMin = juce::jmin(nyquist, sanitized.midHigh + minCrossoverSpacingHz);
-            sanitized.high = juce::jlimit(highMin, nyquist, high);
-
-            return sanitized;
-        }
-    }
-
     StereoImagerModule::StereoImagerModule()
         : MasteringModule("Stereo Imager"),
-          apvts(*this, nullptr, "Parameters", createParameterLayout())
+          apvts(*this, nullptr, "Parameters", createParameterLayout()),
+          widthControls { apvts.getRawParameterValue("LowWidth"), apvts.getRawParameterValue("LowMidWidth"),
+                          apvts.getRawParameterValue("HighMidWidth"), apvts.getRawParameterValue("HighWidth") }
     {
     }
 
@@ -68,149 +40,170 @@ namespace oxygen
 
         layout.add(std::make_unique<juce::AudioParameterBool>("Bypass", "Bypass", false));
 
+        layout.add(std::make_unique<juce::AudioParameterFloat>("Stereoize", "Stereoize Amount",
+            juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f));
+        layout.add(std::make_unique<juce::AudioParameterChoice>("WidthMode", "Width Mode",
+            juce::StringArray { "Protected", "Direct M/S", "Broadband M/S" }, 0));
+        layout.add(std::make_unique<juce::AudioParameterFloat>("StereoizeDelay", "Stereoize Delay",
+            juce::NormalisableRange<float>(1.0f, 20.0f, 0.1f), 6.0f));
         return layout;
     }
 
     void StereoImagerModule::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        juce::dsp::ProcessSpec spec;
-        spec.sampleRate = sampleRate;
-        spec.maximumBlockSize = samplesPerBlock;
-        spec.numChannels = getTotalNumOutputChannels();
+        crossover.prepare({ sampleRate, static_cast<juce::uint32>(samplesPerBlock),
+                            static_cast<juce::uint32>(getTotalNumOutputChannels()) });
+        detectorStep = -std::expm1(-1.0 / (sampleRate * 0.100));
+        gainStep = static_cast<float>(-std::expm1(-1.0 / (sampleRate * 0.010)));
+        // Delay only the generated side component, leaving the centre time-aligned.
+        processingRate = sampleRate;
+        midDelay.assign(static_cast<size_t>(std::ceil(sampleRate * maxStereoizeDelaySeconds)) + 2, {});
+        delaySamples.reset(sampleRate, 0.020);
+        broadbandMix.reset(sampleRate, 0.015);
+        broadbandWidth.reset(sampleRate, 0.010);
+        broadbandSend.reset(sampleRate, 0.010);
+        reset();
+    }
 
-        crossover.prepare(spec);
-
-        bufferLow.setSize(spec.numChannels, samplesPerBlock);
-        bufferLowMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHighMid.setSize(spec.numChannels, samplesPerBlock);
-        bufferHigh.setSize(spec.numChannels, samplesPerBlock);
-
-        detectorCoefficient = std::exp(-1.0 / (sampleRate * 0.100));
-        gainCoefficient = (float) std::exp(-1.0 / (sampleRate * 0.010));
-        for (auto& state : widthStates)
-            state = {};
-        updateParameters();
+    void StereoImagerModule::reset()
+    {
+        // Hosts may seek or bypass for an arbitrary duration. Discard delayed
+        // audio from the previous timeline before resuming processing.
+        resetOnResume = false;
+        crossover.reset();
+        std::fill(midDelay.begin(), midDelay.end(), std::array<float, 5> {});
+        widthStates = {};
+        delaySamples.setCurrentAndTargetValue(static_cast<float>(processingRate * 0.001)
+                                              * apvts.getRawParameterValue("StereoizeDelay")->load());
+        broadbandMix.setCurrentAndTargetValue(apvts.getRawParameterValue("WidthMode")->load() > 1.5f ? 1.0f : 0.0f);
+        broadbandWidth.setCurrentAndTargetValue(widthControls.front()->load());
+        broadbandSend.setCurrentAndTargetValue(apvts.getRawParameterValue("Stereoize")->load() * 0.01f);
+        delayPosition = 0;
+        updateCrossovers();
     }
 
     void StereoImagerModule::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
     {
         if (apvts.getRawParameterValue("Bypass")->load() > 0.5f)
+        {
+            resetOnResume = true;
             return;
-
-        updateParameters();
-
-        const int numChannels = buffer.getNumChannels();
-        const int numSamples = buffer.getNumSamples();
-        if (numSamples == 0)
+        }
+        if (buffer.getNumChannels() < 2)
             return;
-
-        if (numChannels < 2) return; // Stereo only
-
-        // Ensure buffers
-        if (bufferLow.getNumChannels() != numChannels || bufferLow.getNumSamples() < numSamples)
+        if (resetOnResume)
+            reset();
+        juce::ScopedNoDenormals noDenormals;
+        updateCrossovers();
+        const int mode = juce::roundToInt(apvts.getRawParameterValue("WidthMode")->load());
+        const bool direct = mode != 0;
+        broadbandMix.setTargetValue(mode == 2 ? 1.0f : 0.0f);
+        broadbandWidth.setTargetValue(widthControls.front()->load());
+        delaySamples.setTargetValue(static_cast<float>(processingRate * 0.001)
+                                    * apvts.getRawParameterValue("StereoizeDelay")->load());
+        const int historyLength = static_cast<int>(midDelay.size());
+        const float stereoize = apvts.getRawParameterValue("Stereoize")->load() * 0.01f;
+        broadbandSend.setTargetValue(stereoize);
+        const bool useBroadband = mode == 2 || broadbandMix.isSmoothing();
+        std::array<float, 4> sideScales;
+        for (size_t i = 0; i < sideScales.size(); ++i)
         {
-            bufferLow.setSize(numChannels, numSamples, true, true, true);
-            bufferLowMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHighMid.setSize(numChannels, numSamples, true, true, true);
-            bufferHigh.setSize(numChannels, numSamples, true, true, true);
+            const float width = widthControls[i]->load();
+            sideScales[i] = (direct || width <= 1.0f) ? width : 1.0f + (width - 1.0f) * 2.0f;
         }
-
-        // Split Bands
-        for (int ch = 0; ch < numChannels; ++ch)
+        if (!useBroadband)
         {
-            auto* inData = buffer.getReadPointer(ch);
-            auto* lowData = bufferLow.getWritePointer(ch);
-            auto* lowMidData = bufferLowMid.getWritePointer(ch);
-            auto* highMidData = bufferHighMid.getWritePointer(ch);
-            auto* highData = bufferHigh.getWritePointer(ch);
-
-            for (int i = 0; i < numSamples; ++i)
-            {
-                std::array<float, 4> bands {};
-                crossover.processSample(ch, inData[i], bands);
-                lowData[i] = bands[0];
-                lowMidData[i] = bands[1];
-                highMidData[i] = bands[2];
-                highData[i] = bands[3];
-            }
+            broadbandWidth.skip(buffer.getNumSamples());
+            broadbandSend.skip(buffer.getNumSamples());
         }
-
-        // Process Width per band
-        processBand(bufferLow, apvts.getRawParameterValue("LowWidth")->load(), widthStates[0], numSamples);
-        processBand(bufferLowMid, apvts.getRawParameterValue("LowMidWidth")->load(), widthStates[1], numSamples);
-        processBand(bufferHighMid, apvts.getRawParameterValue("HighMidWidth")->load(), widthStates[2], numSamples);
-        processBand(bufferHigh, apvts.getRawParameterValue("HighWidth")->load(), widthStates[3], numSamples);
-
-        // Sum back
-        buffer.clear();
-        for (int ch = 0; ch < numChannels; ++ch)
+        auto* left = buffer.getWritePointer(0);
+        auto* right = buffer.getWritePointer(1);
+        for (int n = 0; n < buffer.getNumSamples(); ++n)
         {
-            buffer.addFrom(ch, 0, bufferLow, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferLowMid, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferHighMid, ch, 0, numSamples);
-            buffer.addFrom(ch, 0, bufferHigh, ch, 0, numSamples);
-
-            auto* out = buffer.getWritePointer(ch);
-            for (int i = 0; i < numSamples; ++i)
+            const float inputL = std::isfinite(left[n]) ? left[n] : 0.0f;
+            const float inputR = std::isfinite(right[n]) ? right[n] : 0.0f;
+            std::array<float, 4> l, r;
+            crossover.processSample(0, inputL, l);
+            crossover.processSample(1, inputR, r);
+            auto& writeFrame = midDelay[static_cast<size_t>(delayPosition)];
+            const float delay = delaySamples.getNextValue();
+            const int wholeDelay = static_cast<int>(delay);
+            const float fraction = delay - static_cast<float>(wholeDelay);
+            int newer = delayPosition - wholeDelay;
+            if (newer < 0)
+                newer += historyLength;
+            const int older = newer == 0 ? historyLength - 1 : newer - 1;
+            const auto& nearFrame = midDelay[static_cast<size_t>(newer)];
+            const auto& farFrame = midDelay[static_cast<size_t>(older)];
+            float outL = 0.0f, outR = 0.0f;
+            for (size_t i = 0; i < l.size(); ++i)
             {
-                if (!std::isfinite(out[i]))
-                    out[i] = 0.0f;
+                const float delayedMid = nearFrame[i] + fraction * (farFrame[i] - nearFrame[i]);
+                writeFrame[i] = 0.5f * (l[i] + r[i]);
+                processBand(widthStates[i], direct, sideScales[i], stereoize, l[i], r[i], delayedMid);
+                outL += l[i];
+                outR += r[i];
             }
+            // Keep both histories warm across topology switches. The broadband
+            // path has no crossover phase rotation, including on transients.
+            const float inputMid = 0.5f * (inputL + inputR);
+            writeFrame.back() = inputMid;
+            if (useBroadband)
+            {
+                const float width = broadbandWidth.getNextValue();
+                const float send = broadbandSend.getNextValue() * juce::jmax(0.0f, width - 1.0f);
+                const float delayedMid = nearFrame.back() + fraction * (farFrame.back() - nearFrame.back());
+                const float outputSide = 0.5f * (inputL - inputR) * width + delayedMid * send;
+                const float mix = broadbandMix.getNextValue();
+                outL = (1.0f - mix) * outL + mix * (inputMid + outputSide);
+                outR = (1.0f - mix) * outR + mix * (inputMid - outputSide);
+            }
+            left[n] = outL;
+            right[n] = outR;
+            if (++delayPosition == historyLength)
+                delayPosition = 0;
         }
     }
 
-    void StereoImagerModule::processBand(juce::AudioBuffer<float>& bandBuffer, float width,
-                                          WidthState& state, int numSamples)
+    void StereoImagerModule::processBand(WidthState& state, bool direct, float requestedScale, float stereoize,
+                                         float& left, float& right, float delayedMid)
     {
-        width = juce::jlimit(0.0f, 2.0f, width);
-        const float requestedSideScale = width <= 1.0f ? width : 1.0f + (width - 1.0f) * 2.0f;
-        auto* left = bandBuffer.getWritePointer(0);
-        auto* right = bandBuffer.getWritePointer(1);
-        const auto follow = [this](double previous, double value)
-        {
-            return detectorCoefficient * previous + (1.0 - detectorCoefficient) * value;
-        };
+        const float mid = 0.5f * (left + right), side = 0.5f * (left - right);
+        state.l2 += detectorStep * (static_cast<double>(left) * left - state.l2);
+        state.r2 += detectorStep * (static_cast<double>(right) * right - state.r2);
+        state.lr += detectorStep * (static_cast<double>(left) * right - state.lr);
 
-        // Continuous energy and gain envelopes make safety decisions independent
-        // of the host block size and avoid abrupt level changes on drum hits.
-        for (int i = 0; i < numSamples; ++i)
+        float scale = requestedScale, compensation = 1.0f;
+        if (!direct && scale > 1.0f)
         {
-            const float l = left[i], r = right[i];
-            const float mid = 0.5f * (l + r), side = 0.5f * (l - r);
-            state.l2 = follow(state.l2, (double) l * l);
-            state.r2 = follow(state.r2, (double) r * r);
-            state.lr = follow(state.lr, (double) l * r);
-            state.mid2 = follow(state.mid2, (double) mid * mid);
-            state.side2 = follow(state.side2, (double) side * side);
-            float scale = requestedSideScale;
-            float compensation = 1.0f;
-            if (scale > 1.0f)
-            {
-                const double denominator = std::sqrt(state.l2 * state.r2);
-                const double correlation = denominator > 1.0e-20 ? state.lr / denominator : 1.0;
-                if (correlation < 0.15 || state.side2 > state.mid2 * 0.64)
-                    scale = juce::jmin(scale, 1.10f);
-                else if (correlation < 0.35 || state.side2 > state.mid2 * 0.36)
-                    scale = juce::jmin(scale, 1.25f);
-                const double energy = state.mid2 + state.side2;
-                if (energy > 1.0e-20)
-                    compensation = (float) std::sqrt(energy / (state.mid2 + state.side2 * scale * scale));
-            }
-            state.midGain = gainCoefficient * state.midGain + (1.0f - gainCoefficient) * compensation;
-            state.sideGain = gainCoefficient * state.sideGain + (1.0f - gainCoefficient) * scale * compensation;
-            left[i] = mid * state.midGain + side * state.sideGain;
-            right[i] = mid * state.midGain - side * state.sideGain;
+            const double denominator = std::sqrt(state.l2 * state.r2);
+            const double correlation = denominator > 1.0e-20 ? state.lr / denominator : 1.0;
+            const double energy = 0.5 * (state.l2 + state.r2);
+            const double side2 = juce::jmax(0.0, 0.5 * (energy - state.lr));
+            const double mid2 = juce::jmax(0.0, 0.5 * (energy + state.lr));
+            if (correlation < 0.15 || side2 > mid2 * 0.64)
+                scale = juce::jmin(scale, 1.10f);
+            else if (correlation < 0.35 || side2 > mid2 * 0.36)
+                scale = juce::jmin(scale, 1.25f);
+            if (energy > 1.0e-20)
+                compensation = static_cast<float>(std::sqrt(energy / (mid2 + side2 * scale * scale)));
         }
+        state.midGain += gainStep * (compensation - state.midGain);
+        state.sideGain += gainStep * (scale * compensation - state.sideGain);
+        // The direct mid/side response uses unity delayed send at maximum width.
+        // Protected mode also limits the send on already-wide material.
+        const float addedGain = (direct ? 1.0f : 0.25f) * juce::jmax(0.0f, scale - 1.0f) * stereoize;
+        state.addedSideGain += gainStep * (addedGain - state.addedSideGain);
+        const float outputSide = side * state.sideGain + delayedMid * state.addedSideGain;
+        left = mid * state.midGain + outputSide;
+        right = mid * state.midGain - outputSide;
     }
 
-    void StereoImagerModule::updateParameters()
+    void StereoImagerModule::updateCrossovers()
     {
-        const auto crossovers = sanitizeCrossovers((float) getSampleRate(),
-                                                   apvts.getRawParameterValue("LowMidX")->load(),
-                                                   apvts.getRawParameterValue("MidHighX")->load(),
-                                                   apvts.getRawParameterValue("HighX")->load());
-
-        crossover.setCrossovers(crossovers.lowMid, crossovers.midHigh, crossovers.high);
+        crossover.setCrossovers(apvts.getRawParameterValue("LowMidX")->load(),
+                                apvts.getRawParameterValue("MidHighX")->load(),
+                                apvts.getRawParameterValue("HighX")->load());
     }
 
     juce::AudioProcessorEditor* StereoImagerModule::createEditor()

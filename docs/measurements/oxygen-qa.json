@@ -1,0 +1,340 @@
+{
+  "version": "1.2.2",
+  "format": "VST3",
+  "platform": "Linux x86-64, Ubuntu 24.04 LTS",
+  "test_date": "2026-11-29",
+  "compiler": "GCC 13.3.0",
+  "juce_version": "8.0.9",
+  "binary_sha256": "4888b0817e644c4e3e1647449592bbb1ff0e8ae40f25b609e4339517f283b4a5",
+  "ctest": {
+    "suites": [
+      "oXygenModuleQA",
+      "oXygenAssistantAudit",
+      "oXygenOptionalMastering",
+      "oXygenDSPRegression",
+      "oXygenAssistantWorkflow"
+    ],
+    "repetitions_per_suite": 3,
+    "executions": 15,
+    "failures": 0
+  },
+  "module_bank": {
+    "module_count": 20,
+    "module_parameters": 231,
+    "value_round_trips": 1046,
+    "individual_automation_renders": 1046,
+    "combined_renders": 1200,
+    "sample_rates_hz": [
+      16000,
+      22050,
+      44100,
+      48000,
+      96000,
+      192000
+    ],
+    "channels": [
+      1,
+      2
+    ],
+    "host_bypass_precision": [
+      "float32",
+      "float64"
+    ]
+  },
+  "host": {
+    "application": "Pedalboard 0.9.17",
+    "runs": [
+      {
+        "block": 64,
+        "rate": 48000,
+        "host_controls": {
+          "controls": 232,
+          "endpoints": 464
+        },
+        "bypass_offsets": {
+          "core rack": 301,
+          "Stem EQ": 2349,
+          "Exciter": 362,
+          "Master Rebalance": 2349,
+          "Unlimiter": 397
+        },
+        "modules": {
+          "Graphic EQ": {
+            "difference_rms_fs": 0.09372669455172267,
+            "wet_peak_fs": 1.0266481637954712
+          },
+          "Dynamic EQ": {
+            "difference_rms_fs": 0.04590662436834669,
+            "wet_peak_fs": 0.8393702507019043
+          },
+          "Multiband Comp": {
+            "difference_rms_fs": 0.20596003165689208,
+            "wet_peak_fs": 0.6711534261703491
+          },
+          "Stereo Imager": {
+            "difference_rms_fs": 0.21326196773040867,
+            "wet_peak_fs": 0.994250476360321
+          },
+          "Gain": {
+            "difference_rms_fs": 0.11159375563776239,
+            "wet_peak_fs": 0.4456250071525574
+          },
+          "Maximizer": {
+            "difference_rms_fs": 0.16416651022207648,
+            "wet_peak_fs": 0.8511379957199097
+          },
+          "Stem EQ": {
+            "difference_rms_fs": 0.04827316021260875,
+            "wet_peak_fs": 1.1860145330429077
+          },
+          "Unlimiter": {
+            "difference_rms_fs": 0.32293784913392903,
+            "wet_peak_fs": 1.737937569618225
+          },
+          "Bass Control": {
+            "difference_rms_fs": 0.12016078831759425,
+            "wet_peak_fs": 0.7159405946731567
+          },
+          "Clarity": {
+            "difference_rms_fs": 0.016270419271646,
+            "wet_peak_fs": 0.8141646981239319
+          },
+          "Impact": {
+            "difference_rms_fs": 0.12189902382500444,
+            "wet_peak_fs": 1.482919692993164
+          },
+          "Low End Focus": {
+            "difference_rms_fs": 0.029086915612001763,
+            "wet_peak_fs": 0.9486549496650696
+          },
+          "Spectral Shaper": {
+            "difference_rms_fs": 0.017093143033010988,
+            "wet_peak_fs": 0.8522447943687439
+          },
+          "Stabilizer": {
+            "difference_rms_fs": 0.015784579933602667,
+            "wet_peak_fs": 0.879990816116333
+          },
+          "Vintage Compressor": {
+            "difference_rms_fs": 0.10391155018586182,
+            "wet_peak_fs": 1.2888624668121338
+          },
+          "Vintage EQ": {
+            "difference_rms_fs": 0.4289066079485966,
+            "wet_peak_fs": 1.93412446975708
+          },
+          "Vintage Limiter": {
+            "difference_rms_fs": 0.11308219169537646,
+            "wet_peak_fs": 0.8912510275840759
+          },
+          "Vintage Tape": {
+            "difference_rms_fs": 0.2264062026070139,
+            "wet_peak_fs": 0.9337467551231384
+          },
+          "Exciter": {
+            "difference_rms_fs": 0.11553058268856137,
+            "wet_peak_fs": 0.8764438033103943
+          },
+          "Master Rebalance": {
+            "difference_rms_fs": 0.0684324011174878,
+            "wet_peak_fs": 1.2962020635604858
+          }
+        }
+      },
+      {
+        "block": 127,
+        "rate": 48000,
+        "host_controls": {
+          "controls": 232,
+          "endpoints": 464
+        },
+        "bypass_offsets": {
+          "core rack": 301,
+          "Stem EQ": 2349,
+          "Exciter": 362,
+          "Master Rebalance": 2349,
+          "Unlimiter": 397
+        },
+        "modules": {
+          "Graphic EQ": {
+            "difference_rms_fs": 0.09372669455172267,
+            "wet_peak_fs": 1.0266481637954712
+          },
+          "Dynamic EQ": {
+            "difference_rms_fs": 0.04590662436834669,
+            "wet_peak_fs": 0.8393702507019043
+          },
+          "Multiband Comp": {
+            "difference_rms_fs": 0.20596003165689208,
+            "wet_peak_fs": 0.6711534261703491
+          },
+          "Stereo Imager": {
+            "difference_rms_fs": 0.21326196773040867,
+            "wet_peak_fs": 0.994250476360321
+          },
+          "Gain": {
+            "difference_rms_fs": 0.11159375563776239,
+            "wet_peak_fs": 0.4456250071525574
+          },
+          "Maximizer": {
+            "difference_rms_fs": 0.16416651022207648,
+            "wet_peak_fs": 0.8511379957199097
+          },
+          "Stem EQ": {
+            "difference_rms_fs": 0.04827316021260875,
+            "wet_peak_fs": 1.1860145330429077
+          },
+          "Unlimiter": {
+            "difference_rms_fs": 0.32293784913392903,
+            "wet_peak_fs": 1.737937569618225
+          },
+          "Bass Control": {
+            "difference_rms_fs": 0.12016078831759425,
+            "wet_peak_fs": 0.7159405946731567
+          },
+          "Clarity": {
+            "difference_rms_fs": 0.016270419271646,
+            "wet_peak_fs": 0.8141646981239319
+          },
+          "Impact": {
+            "difference_rms_fs": 0.12189902382500444,
+            "wet_peak_fs": 1.482919692993164
+          },
+          "Low End Focus": {
+            "difference_rms_fs": 0.029086915612001763,
+            "wet_peak_fs": 0.9486549496650696
+          },
+          "Spectral Shaper": {
+            "difference_rms_fs": 0.017093143033010988,
+            "wet_peak_fs": 0.8522447943687439
+          },
+          "Stabilizer": {
+            "difference_rms_fs": 0.015784579933602667,
+            "wet_peak_fs": 0.879990816116333
+          },
+          "Vintage Compressor": {
+            "difference_rms_fs": 0.10391155018586182,
+            "wet_peak_fs": 1.2888624668121338
+          },
+          "Vintage EQ": {
+            "difference_rms_fs": 0.4289066079485966,
+            "wet_peak_fs": 1.93412446975708
+          },
+          "Vintage Limiter": {
+            "difference_rms_fs": 0.11308219169537646,
+            "wet_peak_fs": 0.8912510275840759
+          },
+          "Vintage Tape": {
+            "difference_rms_fs": 0.2264062026070139,
+            "wet_peak_fs": 0.9337467551231384
+          },
+          "Exciter": {
+            "difference_rms_fs": 0.11553058268856137,
+            "wet_peak_fs": 0.8764438033103943
+          },
+          "Master Rebalance": {
+            "difference_rms_fs": 0.0684324011174878,
+            "wet_peak_fs": 1.2962020635604858
+          }
+        }
+      },
+      {
+        "block": 512,
+        "rate": 48000,
+        "host_controls": {
+          "controls": 232,
+          "endpoints": 464
+        },
+        "bypass_offsets": {
+          "core rack": 301,
+          "Stem EQ": 2349,
+          "Exciter": 362,
+          "Master Rebalance": 2349,
+          "Unlimiter": 397
+        },
+        "modules": {
+          "Graphic EQ": {
+            "difference_rms_fs": 0.09372669455172267,
+            "wet_peak_fs": 1.0266481637954712
+          },
+          "Dynamic EQ": {
+            "difference_rms_fs": 0.04590662436834669,
+            "wet_peak_fs": 0.8393702507019043
+          },
+          "Multiband Comp": {
+            "difference_rms_fs": 0.20596003165689208,
+            "wet_peak_fs": 0.6711534261703491
+          },
+          "Stereo Imager": {
+            "difference_rms_fs": 0.21326196773040867,
+            "wet_peak_fs": 0.994250476360321
+          },
+          "Gain": {
+            "difference_rms_fs": 0.11159375563776239,
+            "wet_peak_fs": 0.4456250071525574
+          },
+          "Maximizer": {
+            "difference_rms_fs": 0.16416651022207648,
+            "wet_peak_fs": 0.8511379957199097
+          },
+          "Stem EQ": {
+            "difference_rms_fs": 0.04827316021260875,
+            "wet_peak_fs": 1.1860145330429077
+          },
+          "Unlimiter": {
+            "difference_rms_fs": 0.32293784913392903,
+            "wet_peak_fs": 1.737937569618225
+          },
+          "Bass Control": {
+            "difference_rms_fs": 0.12016078831759425,
+            "wet_peak_fs": 0.7159405946731567
+          },
+          "Clarity": {
+            "difference_rms_fs": 0.016270419271646,
+            "wet_peak_fs": 0.8141646981239319
+          },
+          "Impact": {
+            "difference_rms_fs": 0.12189902382500444,
+            "wet_peak_fs": 1.482919692993164
+          },
+          "Low End Focus": {
+            "difference_rms_fs": 0.029086915612001763,
+            "wet_peak_fs": 0.9486549496650696
+          },
+          "Spectral Shaper": {
+            "difference_rms_fs": 0.017093143033010988,
+            "wet_peak_fs": 0.8522447943687439
+          },
+          "Stabilizer": {
+            "difference_rms_fs": 0.015784579933602667,
+            "wet_peak_fs": 0.879990816116333
+          },
+          "Vintage Compressor": {
+            "difference_rms_fs": 0.10391155018586182,
+            "wet_peak_fs": 1.2888624668121338
+          },
+          "Vintage EQ": {
+            "difference_rms_fs": 0.4289066079485966,
+            "wet_peak_fs": 1.93412446975708
+          },
+          "Vintage Limiter": {
+            "difference_rms_fs": 0.11308219169537646,
+            "wet_peak_fs": 0.8912510275840759
+          },
+          "Vintage Tape": {
+            "difference_rms_fs": 0.2264062026070139,
+            "wet_peak_fs": 0.9337467551231384
+          },
+          "Exciter": {
+            "difference_rms_fs": 0.11553058268856137,
+            "wet_peak_fs": 0.8764438033103943
+          },
+          "Master Rebalance": {
+            "difference_rms_fs": 0.0684324011174878,
+            "wet_peak_fs": 1.2962020635604858
+          }
+        }
+      }
+    ]
+  }
+}
