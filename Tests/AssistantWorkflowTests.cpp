@@ -95,7 +95,10 @@ void testWorkflow(bool reference)
     require(listening != nullptr, "Listening dialog missing");
     auto* option = listening->getComboBoxComponent(reference ? "referenceEqAmount" : "targetLufs");
     require(option != nullptr, "Assistant listening option missing");
-    option->setSelectedId(reference ? 3 : 5, juce::dontSendNotification);
+    if (reference)
+        option->setSelectedId(3, juce::dontSendNotification);
+    else
+        require(option->getSelectedId() == 1, "Master Assistant should open with Automatic selected");
     auto* analyse = listening->getButton("Analyze now");
     require(analyse && analyse->isEnabled(), "Early analysis did not enable after capturing audio");
     analyse->triggerClick(); // Exercise the real button and its modal callbacks.

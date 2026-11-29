@@ -15,7 +15,7 @@ mkdir -p ~/.vst3
 cp -R oXygen.vst3 ~/.vst3/
 ```
 
-Rescan plugins in the DAW and insert **oXygen** on a mono or stereo track, bus or master. Close active plugin instances before replacing an existing bundle. The release archive includes a user manual, test report and the Linux compatibility details for its binary. [Linux compatibility](docs/linux-install.md)
+Rescan plugins in the DAW and insert **oXygen** on a mono or stereo track, bus or master. Close active plugin instances before replacing an existing bundle. [Linux compatibility](docs/linux-install.md)
 
 ## Processing rack
 
@@ -29,7 +29,7 @@ Per-module bypass and the global VST3 bypass preserve the latency of the current
 
 ## Assisted mastering
 
-- **Master Assist** analyzes the signal feeding the plugin. Select Automatic or a target in LUFS, play a representative passage and select **Analyze now**. The dialog shows the measured preview of the active rack before you apply the suggestion.
+- **Master Assist** analyzes the signal feeding the plugin. Automatic selects a loudness target from the program's dynamics and detected style. You can also select a target in LUFS. Play a representative passage and select **Analyze now** to see the measured rack preview. After Apply, adjust any suggested setting directly in its module.
 - **Reference** imports a WAV or FLAC on a worker thread. Play your mix, set the reference EQ amount and optional frequency smoothing, then analyze and review the proposal. The assistant compares tone without treating a difference in overall volume as EQ.
 - The preview includes inserted modules, their order and bypass states. The achievable loudness depends on the available gain and peak-reduction budget. If the rack changes after analysis, run a new preview before applying.
 
@@ -37,8 +37,8 @@ Per-module bypass and the global VST3 bypass preserve the latency of the current
 
 - [User manual 1.2.2](user_manual.pdf)
 - [Release notes](CHANGELOG.md)
-- [Release test report (PDF)](output/pdf/test-report-1.2.2.pdf)
-- [Linux validation and test commands](docs/validacion-oxygen.md)
+- [Original 1.2.2 release test report (PDF)](output/pdf/test-report-1.2.2.pdf)
+- [Original Linux build validation and test commands](docs/validacion-oxygen.md)
 - [Optional processors](docs/optional-processors.md)
 
 ## Build from source

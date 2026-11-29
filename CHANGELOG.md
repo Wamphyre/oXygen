@@ -9,5 +9,7 @@
 - Improved Maximizer true-peak detection and made soft clipping adjustable. Exciter uses a stereo oversampling path optimized without changing its response in the tested settings.
 - Improved vocal estimation in Master Rebalance. Stem EQ adjusts estimated vocal, bass, drum and other components independently.
 - Master Assist and Reference Match now preview the actual rack. Added audio-driven capture, early analysis, asynchronous reference import, and tonal refinement against the complete output.
+- Master Assist Automatic sets a loudness target using the detected style and a representative measure of program peaks. It measures program loudness after limiting, allowing more gain on mixes with isolated peaks while keeping the true-peak ceiling. Repeated peaks and naturally dynamic styles receive more conservative treatment.
+- Transparent mastering uses a gentler tonal correction. Applied settings remain editable in their individual modules.
 - Added automated tests for the module catalogue, all exposed parameters, state recall, host bypass and both assistant workflows.
 - Updated the user manual and packaged the Linux x86-64 VST3 with a test report.

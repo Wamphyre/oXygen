@@ -44,6 +44,7 @@ namespace oxygen
         {
             float peakDb = -100.0f;
             float truePeakDb = -100.0f;
+            float typicalPeakDb = -100.0f;
             float rmsDb = -100.0f;
             float gatedRmsDb = -100.0f;
             float integratedLufs = -100.0f;
@@ -544,6 +545,11 @@ namespace oxygen
             double sumMid2 = 0.0;
             double sumSide2 = 0.0;
             float peak = 0.0f;
+            float windowPeak = 0.0f;
+            const int peakWindow = juce::roundToInt(0.1 * sampleRate);
+            int nextPeakWindow = peakWindow;
+            std::vector<float> windowPeaks;
+            windowPeaks.reserve((size_t) (numSamples / peakWindow));
 
             for (int sample = 0; sample < numSamples; ++sample)
             {
@@ -555,7 +561,14 @@ namespace oxygen
                 const float mid = 0.5f * (l + r);
                 const float side = 0.5f * (l - r);
 
-                peak = juce::jmax(peak, std::abs(l), std::abs(r));
+                windowPeak = juce::jmax(windowPeak, std::abs(l), std::abs(r));
+                if (sample + 1 == nextPeakWindow)
+                {
+                    windowPeaks.push_back(windowPeak);
+                    peak = std::max(peak, windowPeak);
+                    windowPeak = 0.0f;
+                    nextPeakWindow += peakWindow;
+                }
                 sumL2 += (double) l * l;
                 sumR2 += (double) r * r;
                 sumLR += (double) l * r;
@@ -563,12 +576,20 @@ namespace oxygen
                 sumSide2 += (double) side * side;
             }
 
+            peak = std::max(peak, windowPeak);
             if (peak < 1.0e-6f)
                 return features;
 
             const double overallMeanSquare = (sumL2 + sumR2) / (2.0 * numSamples);
             features.peakDb = gainToDbSafe(peak);
             features.truePeakDb = gainToDbSafe(measureStrictTruePeak(recentAudio, numChannels, numSamples, shouldCancel));
+            features.typicalPeakDb = features.truePeakDb;
+            if (windowPeaks.size() >= 10)
+            {
+                const auto percentile = windowPeaks.begin() + (std::ptrdiff_t) (9 * (windowPeaks.size() - 1) / 10);
+                std::nth_element(windowPeaks.begin(), percentile, windowPeaks.end());
+                features.typicalPeakDb = std::max(gainToDbSafe(*percentile), features.truePeakDb - 6.0f);
+            }
             features.rmsDb = meanSquareToDbSafe(overallMeanSquare);
             features.gatedRmsDb = features.rmsDb;
             features.crestDb = features.truePeakDb - features.rmsDb;
@@ -1566,7 +1587,7 @@ namespace oxygen
             switch (direction)
             {
                 case ArtisticDirection::Transparent:
-                    return { 0.82f, -1.0f, -0.05f, -0.18f, -0.05f, 0.00f };
+                    return { 0.55f, -1.0f, -0.05f, -0.18f, -0.05f, 0.00f };
                 case ArtisticDirection::Warm:
                     return { 0.96f, -0.35f, -0.05f, 0.00f, -0.15f, 0.18f };
                 case ArtisticDirection::Punchy:
@@ -2039,7 +2060,9 @@ namespace oxygen
         if (overCompressedProgram)
             eqIntensity *= 0.90f;
 
-        eqIntensity = juce::jlimit(0.95f, 2.65f, eqIntensity);
+        const float minEqIntensity = effectiveContext.direction == ArtisticDirection::Transparent
+                                   ? directionTuning.eqScale : 0.95f;
+        eqIntensity = juce::jlimit(minEqIntensity, 2.65f, eqIntensity);
 
         for (auto& gainDb : params.eqBandGains)
         {
@@ -2444,8 +2467,20 @@ namespace oxygen
         // Subsequent processing (or a bypassed limiter) may produce peaks
         // between the phases of the four-times reconstruction.
         const float peakLimit = deliveryCeiling - (hasPostProcessing || !limiterActive ? 0.12f : 0.0f);
-        float upper = juce::jlimit(lower, physicalUpper, headroom);
-        float drive = juce::jlimit(lower, upper, targetLufs - baseline);
+        const float conservativeUpper = juce::jlimit(lower, physicalUpper, headroom);
+        // An isolated peak can use more of the limiter's range without reducing
+        // the programme by the same amount. Only compare pre/post loudness when
+        // there are no downstream inserts that could mask the limiter's loss.
+        constexpr float extraPeakAllowanceDb = 6.0f;
+        const bool canMeasureLimiterLoss = limiterActive && !hasPostProcessing;
+        float upper = canMeasureLimiterLoss ? juce::jlimit(lower, physicalUpper, headroom + extraPeakAllowanceDb)
+                                            : conservativeUpper;
+        float drive = juce::jlimit(lower, conservativeUpper, targetLufs - baseline);
+        // Seed the search below the expected onset of gain reduction, allowing
+        // for the Maximizer's internal true-peak margin and detector bias.
+        const float unlimitedDrive = headroom - reductionBudgetDb - 0.6f;
+        float acceptedDrive = juce::jlimit(lower, drive, unlimitedDrive);
+        std::optional<float> rejectedDrive;
         const auto setDrive = [&](float db)
         {
             params.maximizerThreshold = limiterActive ? -std::max(0.0f, db) : 0.0f;
@@ -2455,16 +2490,33 @@ namespace oxygen
         float bestDrive = drive, bestCeiling = deliveryCeiling;
         float bestError = std::numeric_limits<float>::max();
         float bestExcess = std::numeric_limits<float>::max();
-        for (int pass = 0; pass < 6; ++pass)
+        const int maxPasses = canMeasureLimiterLoss ? 8 : 6;
+        for (int pass = 0; pass < maxPasses; ++pass)
         {
             check();
             setDrive(drive);
             const float loudness = render(false);
+            if (!std::isfinite(loudness) || loudness <= -99.0f)
+                break;
+            if (canMeasureLimiterLoss && drive > lower
+                && baseline + drive - loudness > reductionBudgetDb)
+            {
+                rejectedDrive = drive;
+                if (acceptedDrive >= drive)
+                    acceptedDrive = lower;
+                const float next = 0.5f * (acceptedDrive + drive);
+                if (next - acceptedDrive < 0.025f)
+                    break;
+                drive = next;
+                continue;
+            }
             const float peak = peakOf(output, latency);
-            if (!std::isfinite(loudness) || loudness <= -99.0f || !std::isfinite(peak))
+            if (!std::isfinite(peak))
                 break;
             const float error = targetLufs - loudness;
             const float excess = std::max(0.0f, peak - peakLimit);
+            if (excess <= 0.0f)
+                acceptedDrive = std::max(acceptedDrive, drive);
             if (excess < bestExcess || (juce::exactlyEqual(excess, bestExcess) && std::abs(error) < bestError))
             {
                 bestDrive = drive;
@@ -2493,8 +2545,10 @@ namespace oxygen
                 if (std::abs(oldCeiling - params.maximizerCeiling) < 0.025f)
                     upper = std::max(lower, drive - excess - 0.05f);
             }
-            const float next = juce::jlimit(lower, upper, drive + error);
-            if ((bestExcess <= 0.0f && bestError <= 0.5f)
+            float next = juce::jlimit(lower, upper, drive + error);
+            if (rejectedDrive && next >= *rejectedDrive)
+                next = 0.5f * (acceptedDrive + *rejectedDrive);
+            if ((bestExcess <= 0.0f && bestError <= 0.15f)
                 || (std::abs(next - drive) < 0.025f && std::abs(oldCeiling - params.maximizerCeiling) < 0.025f))
                 break;
             drive = next;
@@ -2520,15 +2574,27 @@ namespace oxygen
         const auto resolved = resolveAssistantContext(features, context, detected);
         const auto genre = getGenreTuning(resolved.genre);
         const auto direction = getDirectionTuning(resolved.direction);
-        const bool transparent = resolved.direction == ArtisticDirection::Transparent
-                              || resolved.genre == AssistantGenre::AcousticSolo
-                              || resolved.genre == AssistantGenre::Orchestral
-                              || resolved.genre == AssistantGenre::Chamber;
-        const float budget = transparent ? 1.0f : (features.crestDb < 7.0f ? 1.2f : 2.5f);
+        const bool preserveDynamics = resolved.genre == AssistantGenre::Acoustic
+                                   || resolved.genre == AssistantGenre::AcousticSolo
+                                   || resolved.genre == AssistantGenre::Orchestral
+                                   || resolved.genre == AssistantGenre::Cinematic
+                                   || resolved.genre == AssistantGenre::Chamber;
+        const bool transparent = resolved.direction == ArtisticDirection::Transparent;
+        const bool automatic = !context.targetLufs || !std::isfinite(*context.targetLufs);
         params.maximizerCeiling = juce::jmin(params.maximizerCeiling, -1.0f);
-        const float automaticTarget = juce::jmin(genre.targetLoudnessDb + direction.loudnessBiasDb, -9.5f);
-        const float target = context.targetLufs && std::isfinite(*context.targetLufs)
-                           ? juce::jlimit(-24.0f, -9.0f, *context.targetLufs) : automaticTarget;
+        // The usual peaks guide the musical target. The reconstructed maximum
+        // still governs the limit and the measured full-rack preview.
+        const float peakToLoudness = features.typicalPeakDb - features.gatedRmsDb;
+        const float dynamicAllowance = preserveDynamics ? 1.0f : (transparent ? 3.0f : 4.0f);
+        const float peakBasedTarget = params.maximizerCeiling - std::max(8.0f, peakToLoudness - dynamicAllowance);
+        const float styleTarget = juce::jmin(genre.targetLoudnessDb + direction.loudnessBiasDb,
+                                             resolved.genre == AssistantGenre::Universal ? -12.0f : -9.5f);
+        const float target = automatic ? juce::jlimit(-24.0f, -9.5f, std::min(styleTarget, peakBasedTarget))
+                                       : juce::jlimit(-24.0f, -9.0f, *context.targetLufs);
+        const float transparentBudget = juce::jmap(juce::jlimit(0.0f, 1.0f, (peakToLoudness - 8.0f) / 4.0f),
+                                                   1.0f, 1.7f);
+        const float budget = preserveDynamics ? 1.0f : transparent ? (automatic ? transparentBudget : 1.0f)
+                                                                  : (features.crestDb < 7.0f ? 1.2f : 2.5f);
         calibrateLoudness(params, recentAudio, sampleRate, target, budget, shouldCancel, std::move(rack));
         return params;
     }

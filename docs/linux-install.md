@@ -4,24 +4,24 @@ oXygen 1.2.2 ships as a VST3 bundle for a 64-bit x86 Linux DAW. The release buil
 
 ## Install the bundle
 
-1. Extract `oXygen-1.2.2-linux-x86_64.tar.gz`.
+1. Extract `oXygen-1.2.2-linux-x86_64.zip`.
 2. Copy the complete `oXygen.vst3` directory to the VST3 location scanned by your DAW, such as `~/.vst3`.
 3. Rescan VST3 plugins in the DAW, then open **oXygen** on a mono or stereo track, bus or master.
 
 ```sh
-tar -xzf oXygen-1.2.2-linux-x86_64.tar.gz
+unzip oXygen-1.2.2-linux-x86_64.zip
 mkdir -p ~/.vst3
-cp -R oXygen-1.2.2-linux-x86_64/oXygen.vst3 ~/.vst3/
+cp -R oXygen.vst3 ~/.vst3/
 ```
 
 When updating, close any open instances and replace the entire older bundle. Reopen the project to load its saved rack and parameters. The plugin ID is unchanged.
 
 ## Check a download
 
-Keep `SHA256SUMS` beside the release archives. Verify the downloads before extraction.
+Compare the download's SHA-256 digest with the value published for the release.
 
 ```sh
-sha256sum --ignore-missing -c SHA256SUMS
+sha256sum oXygen-1.2.2-linux-x86_64.zip
 ```
 
 If a plugin scan fails, check that the `Contents/x86_64-linux/oXygen.so` file is present within the bundle. Use `ldd` on that file to identify shared libraries that the desktop is missing.

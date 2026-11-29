@@ -142,6 +142,54 @@ void testMaster()
             "Assistant depended on a bypassed drive control");
 }
 
+void testMasterWithPeaks()
+{
+    const auto analyze = [](int peakSpacing, std::optional<float> target, const char* name)
+    {
+        OxygenAudioProcessor processor;
+        prepare(processor);
+        set(processor, "eq.Bypass", 1.0f);
+        set(processor, "dynamicEq.Bypass", 1.0f);
+        set(processor, "dynamics.Bypass", 1.0f);
+        set(processor, "imager.Bypass", 1.0f);
+        juce::AudioBuffer<float> input(2, 4 * rate);
+        for (int n = 0; n < input.getNumSamples(); ++n)
+        {
+            const auto tone = 0.095f * std::sin(juce::MathConstants<float>::twoPi * 1000.0f * (float) n / rate);
+            const auto value = n % peakSpacing == 0 ? 0.86f : tone;
+            input.setSample(0, n, value);
+            input.setSample(1, n, value);
+        }
+        auto captured = input;
+        process(processor, captured);
+        oxygen::AssistantContext context;
+        context.genre = oxygen::AssistantGenre::Universal;
+        context.direction = oxygen::ArtisticDirection::Transparent;
+        context.targetLufs = target;
+        oxygen::MasteringParameters proposal;
+        require(processor.createMasterAssistantSuggestion(proposal, {}, context), "Peak calibration failed");
+        compareActual(processor, proposal, input, name);
+        require(proposal.previewTruePeakDb && *proposal.previewTruePeakDb <= -1.0f,
+                "Measured calibration exceeded the fixed ceiling");
+        const auto dryLoudness = oxygen::dsp::measureProgramLoudness(input, rate, [] {}).first;
+        const float netDrive = juce::Decibels::gainToDecibels(proposal.outputGain) - proposal.maximizerThreshold;
+        const float maximumLoss = target ? 1.05f : 1.75f;
+        require(dryLoudness + netDrive - *proposal.previewLufs < maximumLoss,
+                "Measured calibration reduced the programme by more than the transparent budget");
+        return proposal;
+    };
+    const auto sparse = analyze(rate * 2, -17.0f, "Sparse peaks");
+    const auto dense = analyze(rate / 50, -17.0f, "Repeated peaks");
+    require(std::abs(*sparse.previewLufs + 17.0f) <= 0.2f, "Isolated peaks prevented a reachable loudness target");
+    require(*dense.previewLufs < *sparse.previewLufs - 1.0f, "Repeated peaks should stop the assistant from adding more drive");
+    require(sparse.targetLufs == -17.0f && dense.targetLufs == -17.0f, "A user-selected target was overridden");
+
+    const auto automaticSparse = analyze(rate * 2, {}, "Automatic / sparse peaks");
+    const auto automaticDense = analyze(rate / 50, {}, "Automatic / repeated peaks");
+    require(automaticSparse.targetLufs > automaticDense.targetLufs + 2.0f,
+            "Automatic target did not distinguish isolated peaks from sustained peak density");
+}
+
 void writeReference(const juce::File& file, const juce::AudioBuffer<float>& reference)
 {
     juce::WavAudioFormat wav;
@@ -292,6 +340,7 @@ void runMasteringAuditTests()
 {
     testReconstruction();
     testMaster();
+    testMasterWithPeaks();
     testReference();
     testInsertedTone();
     testUncontrollableAndCancelled();
