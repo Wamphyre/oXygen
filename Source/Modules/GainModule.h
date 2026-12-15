@@ -30,7 +30,7 @@ namespace oxygen
 
         void reset() override
         {
-            smoothedGain.setCurrentAndTargetValue(*gainParam);
+            smoothedGain.setCurrentAndTargetValue(bypassParam->get() ? 1.0f : gainParam->get());
         }
         bool hasEditor() const override { return true; }
         juce::AudioProcessorEditor* createEditor() override { return new juce::GenericAudioProcessorEditor(*this); }
@@ -38,10 +38,8 @@ namespace oxygen
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (bypassParam->get())
-                return;
-
-            smoothedGain.setTargetValue(*gainParam);
+            // Ramp through unity when bypass changes, just like trim automation.
+            smoothedGain.setTargetValue(bypassParam->get() ? 1.0f : gainParam->get());
 
             smoothedGain.applyGain(buffer, buffer.getNumSamples());
         }

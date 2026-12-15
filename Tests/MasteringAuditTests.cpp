@@ -96,6 +96,88 @@ void compareActual(OxygenAudioProcessor& processor, const oxygen::MasteringParam
             "Assistant peak preview disagrees with reconstructed output");
 }
 
+void testMatchedMonitor()
+{
+    using Monitor = oxygen::dsp::MatchedMonitor;
+    OxygenAudioProcessor rack;
+    for (const auto& node : rack.getModuleNodes())
+        if (node->getProcessor()->getName() != "Gain")
+            node->getProcessor()->getBypassParameter()->setValueNotifyingHost(1.0f);
+    set(rack, "gain.gain", 1.8f);
+    prepare(rack);
+    const auto source = makeMix();
+    const int latency = rack.getLatencySamples();
+    for (auto selection : { Monitor::original, Monitor::processed, Monitor::off, Monitor::original })
+    {
+        rack.monitor.mode.store(selection);
+        auto audio = source;
+        process(rack, audio);
+        const float expected = selection == Monitor::off ? 1.8f : 1.0f;
+        for (int n = rate; n < audio.getNumSamples(); ++n)
+            require(std::abs(audio.getSample(0, n) - expected * source.getSample(0, n - latency)) < 0.0001f,
+                    "Monitor level, timing or release error");
+    }
+    rack.setNonRealtime(true);
+    auto offline = source;
+    process(rack, offline);
+    require(std::abs(offline.getSample(0, 5000) - 1.8f * source.getSample(0, 5000 - latency)) < 0.0001f,
+            "Audition changed offline output");
+}
+
+void testAssistantIntensity()
+{
+    OxygenAudioProcessor rack;
+    prepare(rack);
+    auto input = makeMix(), capture = input;
+    process(rack, capture);
+    oxygen::AssistantContext context;
+    context.direction = oxygen::ArtisticDirection::Punchy;
+    oxygen::MasteringParameters neutral, full, strong;
+    context.intensity = 0;
+    require(rack.createMasterAssistantSuggestion(neutral, {}, context), "Neutral analysis");
+    for (const auto db : neutral.eqBandGains) require(std::abs(db) < 0.001f, "Non-flat neutral EQ");
+    require(!neutral.proposedInsert && neutral.lowRatio == 1 && neutral.highWidth == 1, "Neutral colour");
+    context.intensity = 1;
+    require(rack.createMasterAssistantSuggestion(full, {}, context), "Full analysis");
+    context.intensity = 1.5f;
+    require(rack.createMasterAssistantSuggestion(strong, {}, context), "Strong analysis");
+    for (size_t i = 0; i < full.eqBandGains.size(); ++i)
+        require(std::abs(strong.eqBandGains[i] - full.eqBandGains[i] * 1.5f) < 0.001f, "Intensity scaling");
+    context.suggestInsert = false;
+    oxygen::MasteringParameters custom;
+    require(rack.createMasterAssistantSuggestion(custom, {}, context) && !custom.proposedInsert,
+            "Keep current chain ignored");
+    require(strong.insertName == "Impact" && rack.getModuleNodes().size() == 6, "Insert before Apply");
+    compareActual(rack, strong, input, "Punchy with Impact");
+    require(rack.getModuleNodes().size() == 7 && !rack.applyMasterAssistantSuggestion(full),
+            "Stale insert preview accepted");
+}
+
+void testSuggestedInserts()
+{
+    for (const juce::String name : { "Exciter", "Clarity", "Vintage Tape" })
+    {
+        OxygenAudioProcessor rack;
+        prepare(rack);
+        auto input = makeMix();
+        for (int n = 0; n < input.getNumSamples(); ++n)
+        {
+            const double phase = juce::MathConstants<double>::twoPi * n / rate;
+            float sample = (float) (0.12 * std::sin(440 * phase) + 0.06 * std::sin(200 * phase));
+            if (name == "Clarity") sample += (float) (0.05 * std::sin(10000 * phase));
+            for (int ch = 0; ch < 2; ++ch) input.setSample(ch, n, sample);
+        }
+        auto capture = input;
+        process(rack, capture);
+        oxygen::AssistantContext context;
+        context.direction = name == "Vintage Tape" ? oxygen::ArtisticDirection::Warm : oxygen::ArtisticDirection::Wide;
+        oxygen::MasteringParameters proposal;
+        require(rack.createMasterAssistantSuggestion(proposal, {}, context) && proposal.insertName == name,
+                "Unexpected colour choice");
+        compareActual(rack, proposal, input, name.toRawUTF8());
+    }
+}
+
 void testReconstruction()
 {
     juce::Random random(1874);
@@ -338,6 +420,9 @@ void testUncontrollableAndCancelled()
 
 void runMasteringAuditTests()
 {
+    testMatchedMonitor();
+    testAssistantIntensity();
+    testSuggestedInserts();
     testReconstruction();
     testMaster();
     testMasterWithPeaks();

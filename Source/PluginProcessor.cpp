@@ -229,6 +229,7 @@ void OxygenAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
     bypassScratch.setSize(channels, blockSize);
     dryPosition = restartSamples = 0;
     hostWasBypassed = false;
+    monitor.prepare(sampleRate);
     hostWet.reset(sampleRate, 0.005);
     hostWet.setCurrentAndTargetValue(1.0);
     rackPrepared = true;
@@ -263,6 +264,7 @@ void OxygenAudioProcessor::releaseResources()
 void OxygenAudioProcessor::reset()
 {
     resetRackHistory();
+    monitor.reset();
     dryHistory.clear();
     dryPosition = restartSamples = 0;
     hostWasBypassed = false;
@@ -388,6 +390,7 @@ void OxygenAudioProcessor::processAudio(juce::AudioBuffer<Sample>& buffer, juce:
     inputAudioBufferQueue.push(buffer);
 
     refreshRenderOrder();
+    const bool audition = !bypassed && !isNonRealtime() && monitor.active();
     if (bypassed)
     {
         hostWasBypassed = true;
@@ -408,7 +411,13 @@ void OxygenAudioProcessor::processAudio(juce::AudioBuffer<Sample>& buffer, juce:
         const int count = std::min(blockSize, frames - offset);
         juce::AudioBuffer<Sample> chunk(buffer.getArrayOfWritePointers(), channels, offset, count);
         const bool useDry = bypassed || restartSamples > 0 || hostWet.isSmoothing();
-        advanceDryHistory(chunk, useDry);
+        advanceDryHistory(chunk, useDry || audition);
+        if (renderOrder.count == 0)
+        {
+            // Preserve the host's full precision even for double samples.
+            offset += count;
+            continue;
+        }
         if (!bypassed)
         {
             if constexpr (std::is_same_v<Sample, float>)
@@ -449,6 +458,8 @@ void OxygenAudioProcessor::processAudio(juce::AudioBuffer<Sample>& buffer, juce:
                 }
             }
         }
+        if (audition)
+            monitor.process(chunk, bypassScratch);
         offset += count;
     }
 
@@ -570,7 +581,8 @@ bool OxygenAudioProcessor::insertModule(const juce::String& name)
     if (slot == registeredNodes.end() || std::find(moduleNodes.begin(), moduleNodes.end(), *slot) != moduleNodes.end())
         return false;
     // Keep the existing output trim and final limiter after the new processor.
-    const auto position = std::find_if(moduleNodes.begin(), moduleNodes.end(), [](const auto& node)
+    const auto position = dynamic_cast<oxygen::MaximizerModule*>((*slot)->getProcessor()) != nullptr
+        ? moduleNodes.end() : std::find_if(moduleNodes.begin(), moduleNodes.end(), [](const auto& node)
     {
         return dynamic_cast<oxygen::GainModule*>(node->getProcessor()) != nullptr
             || dynamic_cast<oxygen::MaximizerModule*>(node->getProcessor()) != nullptr;
@@ -587,7 +599,7 @@ bool OxygenAudioProcessor::removeModule(const juce::String& name)
     const juce::ScopedLock lock(topologyLock);
     const auto slot = std::find_if(moduleNodes.begin(), moduleNodes.end(), [&](const auto& node)
     {
-        return node->getProcessor()->getName() == name && dynamic_cast<oxygen::OptionalModule*>(node->getProcessor());
+        return node->getProcessor()->getName() == name;
     });
     if (slot == moduleNodes.end())
         return false;
@@ -646,8 +658,20 @@ void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, Assist
         bool success = false;
         try
         {
-            success = reference ? createReferenceMatchSuggestion(params, error, shouldCancel, context.referenceEqAmount, context.referenceSmoothingOctaves)
-                                : createMasterAssistantSuggestion(params, shouldCancel, context);
+            const auto nodes = getModuleNodes();
+            const bool canAdjust = std::any_of(nodes.begin(), nodes.end(), [](const auto& node)
+            {
+                auto* module = node->getProcessor();
+                return dynamic_cast<oxygen::OptionalModule*>(module) == nullptr
+                    && module->getBypassParameter()->getValue() < 0.5f;
+            });
+            if (!canAdjust)
+                error = "Add or enable a factory processor before using the assistant.";
+            else if (reference)
+                success = createReferenceMatchSuggestion(params, error, shouldCancel, context.referenceEqAmount,
+                                                         context.referenceSmoothingOctaves, context.intensity);
+            else
+                success = createMasterAssistantSuggestion(params, shouldCancel, context);
         }
         catch (const oxygen::AnalysisCancelled&)
         {
@@ -703,6 +727,21 @@ bool OxygenAudioProcessor::applyMasterAssistantSuggestion(const oxygen::Masterin
     const juce::ScopedLock lock(topologyLock);
     if (suggestion.previewRack && *suggestion.previewRack != *captureAssistantRack())
         return false;
+    if (suggestion.proposedInsert)
+    {
+        const auto& insert = *suggestion.proposedInsert;
+        if (!suggestion.previewRack || insert.catalogueIndex < oxygen::coreModuleCount
+            || insert.catalogueIndex >= registeredNodes.size())
+            return false;
+        auto* module = registeredNodes[insert.catalogueIndex]->getProcessor();
+        const auto& controls = module->getParameters();
+        if ((size_t) controls.size() != insert.normalisedValues.size()
+            || !getAvailableModules().contains(module->getName()))
+            return false;
+        for (int i = 0; i < controls.size(); ++i)
+            controls[i]->setValueNotifyingHost(insert.normalisedValues[(size_t) i]);
+        if (!insertModule(module->getName())) return false;
+    }
     applyMasteringParameters(suggestion);
 
     return true;
@@ -776,7 +815,7 @@ juce::String OxygenAudioProcessor::getLoadedReferenceName() const
 }
 
 bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
-    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves)
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves, float intensity)
 {
     if (!hasAssistantCapturedSignal())
     {
@@ -805,7 +844,7 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
 
     params = (inferenceEngine != nullptr)
            ? inferenceEngine->matchReference(sourceBuffer, capturedSampleRate,
-                                             reference->audio, reference->sampleRate, shouldCancel, eqAmount, smoothingOctaves, captureAssistantRack())
+                                             reference->audio, reference->sampleRate, shouldCancel, eqAmount, smoothingOctaves, captureAssistantRack(), intensity)
            : oxygen::MasteringParameters {};
 
     if (!params.usedAnalysis)
@@ -834,9 +873,9 @@ std::shared_ptr<const oxygen::AssistantRackState> OxygenAudioProcessor::captureA
 
 void OxygenAudioProcessor::applyMasteringParameters(const oxygen::MasteringParameters& params)
 {
-    for (auto& node : mainProcessorGraph->getNodes())
-        if (auto* processor = node->getProcessor())
-            oxygen::applyParametersToModule(processor, params);
+    for (const auto& node : moduleNodes)
+        if (node->getProcessor()->getBypassParameter()->getValue() < 0.5f)
+            oxygen::applyParametersToModule(node->getProcessor(), params);
 }
 
 bool OxygenAudioProcessor::hasEditor() const
@@ -853,7 +892,8 @@ void OxygenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     const juce::ScopedLock lock(topologyLock);
     juce::ValueTree root(pluginStateType);
-    root.setProperty("version", 3, nullptr);
+    root.setProperty("version", 4, nullptr);
+    root.setProperty("uiScale", uiScalePercent.load(), nullptr);
 
     juce::ValueTree moduleOrder(moduleOrderStateType);
     for (const auto& name : getCurrentModuleOrder())
@@ -907,7 +947,9 @@ void OxygenAudioProcessor::setStateInformation (const void* data, int sizeInByte
     for (const auto& child : root.getChildWithName(moduleOrderStateType))
         if (child.hasProperty("name"))
             savedOrder.add(child["name"].toString());
-    applyModuleOrder(savedOrder);
+    const int scale = root.getProperty("uiScale", 100);
+    uiScalePercent.store(scale >= 100 && scale <= 200 && scale % 25 == 0 ? scale : 100);
+    applyModuleOrder(savedOrder, (int) root["version"] < 4 || !root.getChildWithName(moduleOrderStateType).isValid());
 }
 
 float OxygenAudioProcessor::getInputLevel(int channel) const
@@ -958,7 +1000,7 @@ juce::StringArray OxygenAudioProcessor::getCurrentModuleOrder() const
     return order;
 }
 
-void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder)
+void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder, bool restoreDefaults)
 {
     auto remaining = registeredNodes;
     std::vector<juce::AudioProcessorGraph::Node::Ptr> reordered;
@@ -984,7 +1026,7 @@ void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder)
     // Older sessions list only the original rack. Keep unlisted optional
     // modules outside the signal path, including their latency.
     for (const auto& node : remaining)
-        if (dynamic_cast<oxygen::OptionalModule*>(node->getProcessor()) == nullptr)
+        if (restoreDefaults && dynamic_cast<oxygen::OptionalModule*>(node->getProcessor()) == nullptr)
             reordered.push_back(node);
     moduleNodes = std::move(reordered);
     updateGraphConnections();

@@ -72,9 +72,9 @@ namespace
     class AssistantDialog final : public juce::AlertWindow
     {
     public:
-        AssistantDialog(const juce::String& title, const juce::String& text,
+        AssistantDialog(juce::Component* owner, const juce::String& title, const juce::String& text,
                         juce::MessageBoxIconType icon)
-            : juce::AlertWindow(title, {}, icon), message(text)
+            : juce::AlertWindow(title, {}, icon, owner), message(text)
         {
             addCustomComponent(&message);
         }
@@ -348,7 +348,7 @@ void MainComponent::startReferenceListening(const juce::File& file)
     assistantUiState = AssistantUiState::loadingReference;
     setAssistantButtonsEnabled(false);
     referenceButton->setButtonText("LOADING...");
-    auto* window = new AssistantDialog("Reference Match", "Finding a representative excerpt in the reference...",
+    auto* window = new AssistantDialog(this, "Reference Match", "Finding a representative excerpt in the reference...",
                                        juce::AlertWindow::NoIcon);
     window->progress = -1.0;
     window->addProgressBarComponent(window->progress);
@@ -419,6 +419,22 @@ void MainComponent::completeAssistantListening()
                 context.targetLufs = target->getText().getFloatValue();
             target->setEnabled(false);
         }
+        if (auto* amount = window->getComboBoxComponent("intensity"))
+        {
+            context.intensity = amount->getText().getFloatValue() * 0.01f;
+            amount->setEnabled(false);
+        }
+        if (auto* colour = window->getComboBoxComponent("suggestInsert"))
+        {
+            context.suggestInsert = colour->getSelectedId() == 1;
+            colour->setEnabled(false);
+        }
+        if (auto* style = window->getComboBoxComponent("masterStyle"))
+        {
+            // The first entry maps to Balanced, which enables auto detection.
+            context.direction = static_cast<oxygen::ArtisticDirection>(style->getSelectedItemIndex());
+            style->setEnabled(false);
+        }
         if (auto* amount = window->getComboBoxComponent("referenceEqAmount"))
         {
             context.referenceEqAmount = 0.01f * amount->getText().getFloatValue();
@@ -477,6 +493,10 @@ void MainComponent::completeAssistantListening()
             safeThis->pendingAssistantWindowTitle = title;
             juce::String message = reference ? "Apply matched settings from \"" + shortenForDialog(referenceName, 28) + "\"?"
                                              : "Apply the recommended mastering settings?";
+            if (suggestion.profile.isNotEmpty())
+                message += "\nProfile " + suggestion.profile;
+            if (suggestion.insertName.isNotEmpty())
+                message += "  +  " + suggestion.insertName;
             if (suggestion.previewLufs)
                 message += "\nTarget " + juce::String(suggestion.targetLufs, 1) + " LUFS. Rack preview "
                         + juce::String(*suggestion.previewLufs, 1) + " LUFS.";
@@ -492,7 +512,7 @@ void MainComponent::showAssistantApplyConfirmation(const juce::String& windowTit
     if (!pendingAssistantParameters.has_value())
         return;
 
-    auto* confirmationWindow = new AssistantDialog(windowTitle, messageText, juce::AlertWindow::QuestionIcon);
+    auto* confirmationWindow = new AssistantDialog(this, windowTitle, messageText, juce::AlertWindow::QuestionIcon);
     confirmationWindow->addButton("Apply", 1);
     confirmationWindow->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     confirmationWindow->setAlwaysOnTop(true);
@@ -560,7 +580,7 @@ void MainComponent::beginListeningSession(AssistantUiState state,
                                            : "REFERENCE");
     setAssistantButtonsEnabled(false);
 
-    auto* listenWindow = new AssistantDialog(windowTitle, windowMessage, juce::AlertWindow::NoIcon);
+    auto* listenWindow = new AssistantDialog(this, windowTitle, windowMessage, juce::AlertWindow::NoIcon);
     if (state == AssistantUiState::listeningReference)
     {
         listenWindow->addComboBox("referenceEqAmount", { "0%", "25%", "50%", "75%", "100%" }, "Reference EQ amount");
@@ -571,7 +591,14 @@ void MainComponent::beginListeningSession(AssistantUiState state,
     {
         listenWindow->addComboBox("targetLufs", { "Automatic", "-9", "-12", "-14", "-16", "-18", "-23" },
                                   "Target loudness (LUFS)");
+        listenWindow->addComboBox("masterStyle", { "Automatic", "Transparent", "Warm", "Punchy", "Wide", "Aggressive" },
+                                  "Mastering style");
+        listenWindow->addComboBox("suggestInsert", { "Suggest a colour module", "Keep current chain" },
+                                  "Factory rack");
     }
+    listenWindow->addComboBox("intensity", { "0%", "25%", "50%", "75%", "100%", "125%", "150%" },
+                              "Tone, dynamics and stereo intensity");
+    listenWindow->getComboBoxComponent("intensity")->setSelectedId(5);
     listenWindow->addProgressBarComponent(listenWindow->progress);
     listenWindow->addButton("Analyze now", 2, juce::KeyPress(juce::KeyPress::returnKey));
     auto* analyse = listenWindow->getButton("Analyze now");
@@ -580,7 +607,7 @@ void MainComponent::beginListeningSession(AssistantUiState state,
     {
         if (safe != nullptr) safe->completeAssistantListening();
     };
-    showProgressWindow(listenWindow, state == AssistantUiState::listeningReference ? 358 : 300);
+    showProgressWindow(listenWindow, state == AssistantUiState::listeningReference ? 420 : 475);
 }
 
 void MainComponent::showProgressWindow(juce::AlertWindow* listenWindow, int height)

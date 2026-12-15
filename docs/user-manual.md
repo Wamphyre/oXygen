@@ -1,6 +1,6 @@
 # oXygen User Manual
 
-Version 1.2.2 · VST3 mastering plugin
+Version 1.2.3 · VST3 mastering plugin
 
 ## Install on Linux
 
@@ -10,6 +10,8 @@ Version 1.2.2 · VST3 mastering plugin
 
 The release archive lists the binary's Linux compatibility and contains the test report. Use a DAW that supports VST3 and plugin delay compensation.
 
+Choose **UI 100%** in the header to scale the interface from 100% to 200% in steps of 25%. Each plugin instance recalls its own scale.
+
 ## Start with the rack
 
 **Graphic EQ → Dynamic EQ → Multiband Comp → Stereo Imager → Gain → Maximizer**
@@ -18,11 +20,11 @@ This is the factory order. It starts with broad tone correction and ends with ou
 
 | Rack control | Action |
 | --- | --- |
-| Add processor | Insert one of fourteen optional stages. |
+| Add processor | Add any missing processor. Each stage can appear once. |
 | Up / down arrows | Move the stage within the chain. Order affects signal flow and the result. |
 | B | Bypass or activate the stage while preserving its timing in the current rack. |
 | Chevron | Collapse or expand controls. |
-| Remove | Remove an optional stage. The DAW receives any change in total latency. |
+| Remove | Remove any stage. An empty rack passes the signal through. The DAW receives any change in total latency. |
 
 The DAW saves inserted stages, order, controls and bypass states with the project. The rack also exposes parameters for VST3 automation. Gain is available in the rack as a dedicated trim stage.
 
@@ -30,14 +32,18 @@ The DAW saves inserted stages, order, controls and bypass states with the projec
 
 # Assisted mastering
 
+Both assistants offer **Tone, dynamics and stereo intensity** from 0% to 150%. At 0% the suggested EQ is flat, compression ratios are 1:1 and stereo widths are neutral. Output gain and peak protection remain active.
+
+Use the menu beside **Add processor** to compare **A** (original) and **B** (processed) at matched levels. Let the level estimate settle for a few seconds. Switch **A/B off** before recording or exporting in real time. Offline rendering ignores the monitor when the host signals offline mode.
+
 ## Master Assist
 
-1. Select **MASTER ASSIST**. Set **Target loudness** to Automatic or choose a value in LUFS.
+1. Select **MASTER ASSIST**. Set **Target loudness** to Automatic or choose a value in LUFS. Select Automatic, Transparent, Warm, Punchy, Wide or Aggressive for the mastering style.
 2. Play a representative passage through the plugin. The capture indicator follows incoming audio and the listening pass can hold up to 60 seconds.
 3. Choose **Analyze now** once enough audio is available, or let the capture fill. oXygen analyzes and renders a preview on a worker thread.
 4. Review the target, preview LUFS and true peak. Choose **Apply** to write the suggested controls or **Cancel** to exit before applying.
 
-The assistant adjusts the base processing stages already in your session. The preview measures their actual order and bypass states together with active inserts. A stale preview is rejected if the rack or its settings change before Apply.
+The assistant adjusts enabled factory stages. With the full factory rack in its original order, it can also propose Clarity, Exciter, Impact or Vintage Tape. Review the proposed addition before applying or select **Keep current chain** before analysis. The preview measures their actual order and bypass states together with active inserts. A stale preview is rejected if the rack or its settings change before Apply.
 
 ## Reference Match
 
@@ -45,7 +51,7 @@ The assistant adjusts the base processing stages already in your session. The pr
 2. Play your own premaster through the plugin. Set **Reference EQ amount** and **Additional EQ smoothing (octaves)** in the listening dialog.
 3. Select **Analyze now**, review the preview and choose **Apply** if you want to use the suggested settings.
 
-**EQ amount** scales the tonal correction. At 0% the suggested Graphic EQ curve is flat, while the assistant can still propose changes to other mastering stages. **Frequency smoothing** favors broad tonal moves. A value of zero retains the unsmoothed correction. Compare references and results at matched playback levels when judging tone.
+**EQ amount** scales the tonal correction. At 0% the suggested Graphic EQ curve is flat, while the assistant can still propose changes to other mastering stages. **Frequency smoothing** favors broad tonal moves. At zero, automatic smoothing can still reduce narrow corrections when the arrangements differ. Compare references and results at matched playback levels when judging tone.
 
 ## Read the preview
 
@@ -123,7 +129,7 @@ The exciter uses 4× FIR oversampling. Match playback level when comparing diffe
 
 ## Timing and manual checks
 
-The DAW receives the accumulated latency of the current rack. At 48 kHz the factory rack reports **301 samples**. Stem EQ and Master Rebalance add **2,048 samples each**. Exciter adds **61 samples** and Unlimiter adds **96 samples**. Rates and insert choices can change the total. Bypass preserves alignment and removing an optional stage updates the reported latency.
+The DAW receives the accumulated latency of the current rack. At 48 kHz the factory rack reports **301 samples**. Stem EQ and Master Rebalance add **2,048 samples each**. Exciter adds **61 samples** and Unlimiter adds **96 samples**. Rates and insert choices can change the total. Bypass preserves alignment and removing a stage updates the reported latency.
 
 Use meter readings and level-matched listening together. Compare the final chain in stereo and mono, and check quiet passages, loud passages and transitions across the full program. If the rack changes during assistant analysis, capture a new preview. Measurements in the Apply dialog describe the captured excerpt.
 

@@ -220,6 +220,22 @@ void testModuleSignalRanges()
             if (parameter != bypass) parameter->setValueNotifyingHost(0.57f);
         const auto input = fixture(2, rate, 4096);
         auto output = input;
+        // Compare two steady renders of the same signal, with identical
+        // latency and reset histories, to detect an inert processing stage.
+        auto renderSetting = [&](float value)
+        {
+            for (auto* parameter : module->getParameters())
+                if (parameter != bypass) parameter->setValueNotifyingHost(value);
+            module->prepareToPlay(rate, 512);
+            auto audio = fixture(2, rate, 24000);
+            processBlocks(*module, audio, true);
+            return audio;
+        };
+        auto delta = renderSetting(0.35f);
+        const auto other = renderSetting(0.57f);
+        for (int ch = 0; ch < 2; ++ch)
+            delta.addFrom(ch, 0, other, ch, 0, delta.getNumSamples(), -1.0f);
+        require(delta.getMagnitude(12000, 12000) > 1.0e-4f, "No response to controls: " + description);
         for (auto* parameter : module->getParameters())
         {
             auto& range = dynamic_cast<juce::RangedAudioParameter&>(*parameter);

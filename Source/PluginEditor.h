@@ -2,7 +2,7 @@
 #include "PluginProcessor.h"
 #include "GUI/MainComponent.h"
 
-class OxygenAudioProcessorEditor  : public juce::AudioProcessorEditor
+class OxygenAudioProcessorEditor  : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     OxygenAudioProcessorEditor (OxygenAudioProcessor&);
@@ -13,7 +13,13 @@ public:
 
 private:
     OxygenAudioProcessor& audioProcessor;
-    std::unique_ptr<MainComponent> mainComponent;
+    MainComponent mainComponent;
+    juce::ComboBox scaleMenu;
+    juce::Component canvas;
+    juce::Viewport viewport;
+    int preferredWidth, preferredHeight;
+    void timerCallback() override;
+    void applyScale(int percent);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OxygenAudioProcessorEditor)
 };

@@ -95,10 +95,18 @@ void testWorkflow(bool reference)
     require(listening != nullptr, "Listening dialog missing");
     auto* option = listening->getComboBoxComponent(reference ? "referenceEqAmount" : "targetLufs");
     require(option != nullptr, "Assistant listening option missing");
+    auto* intensity = listening->getComboBoxComponent("intensity");
+    require(intensity && intensity->getNumItems() == 7 && intensity->getText() == "100%", "Intensity missing");
+    intensity->setSelectedId(6, juce::dontSendNotification);
     if (reference)
         option->setSelectedId(3, juce::dontSendNotification);
     else
+    {
         require(option->getSelectedId() == 1, "Master Assistant should open with Automatic selected");
+        auto* style = listening->getComboBoxComponent("masterStyle");
+        require(style && style->getSelectedId() == 1 && style->getNumItems() == 6, "Style selector missing");
+        style->setSelectedId(4, juce::dontSendNotification);
+    }
     auto* analyse = listening->getButton("Analyze now");
     require(analyse && analyse->isEnabled(), "Early analysis did not enable after capturing audio");
     analyse->triggerClick(); // Exercise the real button and its modal callbacks.
@@ -182,6 +190,39 @@ namespace
         return nullptr;
     }
 
+    void testEditorScale()
+    {
+        OxygenAudioProcessor processor;
+        std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+        auto* menu = dynamic_cast<juce::ComboBox*>(findControl(*editor, "uiScale"));
+        require(menu && menu->getSelectedId() == 100 && menu->getNumItems() == 5, "Scale picker missing");
+        auto* main = menu->findParentComponentOfClass<MainComponent>();
+        require(main != nullptr, "Scale selector outside main panel");
+        auto* ab = dynamic_cast<juce::ComboBox*>(findControl(*editor, "matchedMonitor"));
+        require(ab && ab->getSelectedId() == 1, "Missing A/B menu");
+        ab->setSelectedId(2, juce::sendNotificationSync);
+        require(processor.monitor.mode.load() == oxygen::dsp::MatchedMonitor::original, "A/B selection");
+        const auto initial = state(processor);
+        for (int percent : { 100, 125, 150, 175, 200 })
+        {
+            menu->setSelectedId(percent, juce::sendNotificationSync);
+            editor->setSize(915, 650);
+            const auto bounds = editor->getLocalArea(menu, menu->getLocalBounds());
+            require(bounds.getHeight() == 32 * percent / 100, "Scale did not resize controls");
+            require(main->getBoundsInParent().getWidth() >= 900 * percent / 100, "Panel too narrow");
+        }
+        const auto saved = state(processor);
+        processor.setStateInformation(initial.getData(), (int) initial.getSize());
+        pump(300);
+        require(menu->getSelectedId() == 100, "Open editor ignored session scale");
+        editor.reset();
+        require(processor.monitor.mode.load() == oxygen::dsp::MatchedMonitor::off, "A/B left on after close");
+        processor.setStateInformation(saved.getData(), (int) saved.getSize());
+        editor.reset(processor.createEditor());
+        menu = dynamic_cast<juce::ComboBox*>(findControl(*editor, "uiScale"));
+        require(menu && menu->getSelectedId() == 200, "Scale lost on reopen");
+    }
+
     void testModuleMenu()
     {
         OxygenAudioProcessor processor;
@@ -218,11 +259,20 @@ namespace
             require(processor.getModuleNodes().size() == 6 && menu->getNumItems() == 14,
                     "Remove did not return processor to picker");
         }
+        for (const auto& node : processor.getModuleNodes())
+        {
+            auto* remove = dynamic_cast<juce::TextButton*>(findControl(editor, "remove-" + node->getProcessor()->getName()));
+            require(remove != nullptr, "Factory remove button missing");
+            remove->triggerClick();
+            pump(150);
+        }
+        require(processor.getModuleNodes().empty() && menu->getNumItems() == 20, "Cannot clear rack via UI");
     }
 }
 
 void runAssistantWorkflowTests()
 {
+    testEditorScale();
     testModuleMenu();
     testWorkflow(false);
     testWorkflow(true);

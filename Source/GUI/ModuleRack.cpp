@@ -1,7 +1,6 @@
 #include "ModuleRack.h"
 #include "../PluginProcessor.h"
 #include "../MasteringModule.h"
-#include "../Modules/OptionalModule.h"
 #include "ModuleWrapper.h"
 
 using namespace oxygen;
@@ -13,6 +12,13 @@ ModuleRack::ModuleRack(OxygenAudioProcessor& p) : audioProcessor(p)
 
     // Show the vertical scrollbar only when the rack is taller than the viewport.
     setScrollBarsShown(true, false);
+    comparison.setComponentID("matchedMonitor");
+    comparison.addItemList({ "A/B off - normal output", "A - original (matched)", "B - processed (matched)" }, 1);
+    comparison.setSelectedId(1, juce::dontSendNotification);
+    comparison.onChange = [this]
+    {
+        audioProcessor.monitor.mode.store(static_cast<oxygen::dsp::MatchedMonitor::Mode>(comparison.getSelectedItemIndex()));
+    };
     addModule.setComponentID("optionalModuleMenu");
     addModule.setTextWhenNothingSelected("Add processor...");
     addModule.setTooltip("Insert a mastering processor before the output stages");
@@ -25,6 +31,7 @@ ModuleRack::ModuleRack(OxygenAudioProcessor& p) : audioProcessor(p)
 
 ModuleRack::~ModuleRack()
 {
+    audioProcessor.monitor.mode.store(oxygen::dsp::MatchedMonitor::off);
 }
 
 void ModuleRack::updateModuleList()
@@ -37,6 +44,7 @@ void ModuleRack::updateModuleList()
     addModule.addItemList(available, 1);
     addModule.setEnabled(!available.isEmpty());
     contentComponent->addAndMakeVisible(addModule);
+    contentComponent->addAndMakeVisible(comparison);
 
     oxygen::ModuleWrapper* inserted = nullptr;
     const auto& nodes = audioProcessor.getModuleNodes();
@@ -66,8 +74,7 @@ void ModuleRack::updateModuleList()
                 wrapper->onHeightChanged = [this] { resized(); };
                 
                 // Use a copy of i to avoid scope issues in lambda
-                if (dynamic_cast<OptionalModule*>(processor) != nullptr)
-                    wrapper->onRemove = [this, name] { audioProcessor.removeModule(name); };
+                wrapper->onRemove = [this, name] { audioProcessor.removeModule(name); };
                 wrapper->onMoveUp   = [this, i] { audioProcessor.moveModuleUp(i); };
                 wrapper->onMoveDown = [this, i] { audioProcessor.moveModuleDown(i); };
             }
@@ -92,6 +99,7 @@ void ModuleRack::resized()
     const bool needsVerticalScroll = contentHeight > getMaximumVisibleHeight();
     const int contentWidth = juce::jmax(1, getWidth() - (needsVerticalScroll ? getScrollBarThickness() : 0));
     addModule.setBounds(0, 0, juce::jmin(260, contentWidth), selectorHeight);
+    comparison.setBounds(contentWidth - 235, 0, 235, selectorHeight);
     int y = selectorHeight + 5;
     for (auto* wrapper : moduleWrappers)
     {

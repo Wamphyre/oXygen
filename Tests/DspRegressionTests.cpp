@@ -227,6 +227,29 @@ void testAutomationTiming()
         return output;
     };
     require(difference(automated(7), automated(1024)) < 3.0e-6f, "EQ or trim automation depends on host block size");
+
+    oxygen::GainModule gain;
+    gain.getParameters()[0]->setValueNotifyingHost(0.25f);
+    prepare(gain, 48000.0, 1);
+    juce::AudioBuffer<float> block(1, 512);
+    juce::MidiBuffer midi;
+    for (bool bypass : { true, false })
+    {
+        gain.getBypassParameter()->setValueNotifyingHost(bypass ? 1.0f : 0.0f);
+        float previous = bypass ? 0.5f : 1.0f;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            std::fill_n(block.getWritePointer(0), 512, 1.0f);
+            gain.processBlock(block, midi);
+            for (int n = 0; n < 512; ++n)
+            {
+                const float sample = block.getSample(0, n);
+                require(std::abs(sample - previous) < 0.001f, "Trim bypass discontinuity");
+                previous = sample;
+            }
+        }
+        require(std::abs(previous - (bypass ? 1.0f : 0.5f)) < 1e-6f, "Trim bypass did not settle");
+    }
 }
 
 void testProgramLoudness()
@@ -348,6 +371,16 @@ void testAssistant()
     source.applyGain(0.2f);
     const auto suggestion = engine.predict(source, 48000.0, { oxygen::AssistantGenre::Pop, oxygen::ArtisticDirection::Balanced });
     require(suggestion.usedAnalysis && suggestion.maximizerThreshold < -8.0f, "Quiet source retains fixed gain cap");
+    oxygen::MultibandCompressorModule dynamics;
+    oxygen::applyParametersToModule(&dynamics, suggestion);
+    auto compressed = render(dynamics, source, 48000.0, true);
+    auto neutral = suggestion;
+    neutral.lowRatio = neutral.lowMidRatio = neutral.highMidRatio = neutral.highRatio = 1.0f;
+    oxygen::applyParametersToModule(&dynamics, neutral);
+    const auto uncompressed = render(dynamics, source, 48000.0, true);
+    const auto reduction = rmsDb(uncompressed) - rmsDb(compressed);
+    std::cout << "Assistant quiet-source multiband reduction: " << reduction << " dB\n";
+    require(reduction > 0.1f && reduction < 2.5f, "Quiet mix compression inactive or excessive");
     oxygen::AssistantContext target;
     target.genre = oxygen::AssistantGenre::Pop;
     target.targetLufs = -23.0f;

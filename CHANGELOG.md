@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3 - 2026-12-15
+
+- Added level-matched original/processed monitoring and an intensity selector for both assistants.
+- Automatic mastering now budgets peak headroom, compares energy per octave, and checks short-window contrast in the rendered preview. Reference matching adapts its smoothing and strength to differences between arrangements.
+- Master Assist can suggest Clarity, Impact, Exciter or Vintage Tape on a factory rack. The preview includes the proposed insertion before Apply.
+- Added 100–200% interface scaling with per-instance recall and scrolling in small host windows.
+- All six factory stages can be removed and reinserted. Saved chains can be empty.
+- Added a mastering style selector. Master Assist adapts compression thresholds to quieter bands and increases EQ correction on imbalanced material. Reference Match checks up to two refinements against the rendered spectrum.
+- Applying a suggestion preserves removed and bypassed stages. Gain ramps smoothly when bypass is toggled.
+
 ## 1.2.2 - 2026-11-29
 
 - Expanded the reorderable rack to 20 processors, including spectral processors, source balance, peak restoration, vintage processors and harmonic excitation.

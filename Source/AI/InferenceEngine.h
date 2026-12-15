@@ -59,6 +59,8 @@ namespace oxygen
         AssistantGenre genre = AssistantGenre::Universal;
         ArtisticDirection direction = ArtisticDirection::Balanced;
         std::optional<float> targetLufs {};
+        float intensity = 1.0f;
+        bool suggestInsert = true;
         float referenceEqAmount = 1.0f;
         float referenceSmoothingOctaves = 0.0f;
     };
@@ -121,6 +123,8 @@ namespace oxygen
         // Captured on analysis for the live rack. Apply validates it in case
         // an edit, host state restore or automation changed the preview inputs.
         std::shared_ptr<const AssistantRackState> previewRack;
+        std::optional<AssistantModuleState> proposedInsert;
+        juce::String insertName, profile;
         bool usedAnalysis = false;
     };
 
@@ -154,7 +158,8 @@ namespace oxygen
                                            double referenceSampleRate,
                                            const CancellationCheck& shouldCancel = {},
                                            float eqAmount = 1.0f, float smoothingOctaves = 0.0f,
-                                           std::shared_ptr<const AssistantRackState> rack = {});
+                                           std::shared_ptr<const AssistantRackState> rack = {},
+                                           float intensity = 1.0f);
 
         bool isModelLoaded() const { return modelLoaded; }
 

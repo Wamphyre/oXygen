@@ -1,7 +1,6 @@
 #include "ModuleWrapper.h"
 #include "Theme.h"
 #include "../Modules/MaximizerModule.h"
-#include "../Modules/OptionalModule.h"
 
 namespace oxygen
 {
@@ -40,12 +39,9 @@ namespace oxygen
         downButton.setButtonText(juce::CharPointer_UTF8("\xe2\x86\x93")); // Down arrow
         downButton.onClick = [this] { if (onMoveDown) onMoveDown(); };
 
-        if (dynamic_cast<OptionalModule*>(processor) != nullptr)
-        {
-            removeButton.setComponentID("remove-" + name);
-            addAndMakeVisible(removeButton);
-            removeButton.onClick = [this] { if (onRemove) onRemove(); };
-        }
+        removeButton.setComponentID("remove-" + name);
+        addAndMakeVisible(removeButton);
+        removeButton.onClick = [this] { if (onRemove) onRemove(); };
 
         if (auto* maximizerModule = dynamic_cast<oxygen::MaximizerModule*>(processor))
         {

@@ -111,5 +111,14 @@ void runOptionalRackTests()
     }
     require(combined > oldLatency && combined == rack.getLatencySamples(), "Combined rack PDC");
     require(renderDelayedImpulse(rack, combined) < 1.0e-6, "Combined bypass alignment");
+    for (const auto& node : rack.getModuleNodes())
+        require(rack.removeModule(node->getProcessor()->getName()), "Factory removal failed");
+    require(rack.getLatencySamples() == 0 && renderDelayedImpulse(rack, 0) < 1.0e-6, "Empty rack changed audio");
+    juce::MemoryBlock empty;
+    rack.getStateInformation(empty);
+    require(rack.insertModule("Gain") && rack.insertModule("Maximizer")
+            && rack.getModuleNodes().back()->getProcessor()->getName() == "Maximizer", "Output order");
+    rack.setStateInformation(empty.getData(), (int) empty.getSize());
+    require(rack.getModuleNodes().empty() && rack.getAvailableModules().size() == 20, "Empty rack recall");
     require(!rack.removeModule("Maximizer") && !rack.insertModule("Unknown"), "Invalid topology edit accepted");
 }

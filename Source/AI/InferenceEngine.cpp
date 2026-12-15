@@ -245,7 +245,7 @@ namespace oxygen
         float deriveDynamicEqThreshold(float bandRmsDb, float rangeDb, float transientMotionDb, float offsetDb)
         {
             const float transientOffsetDb = juce::jlimit(-1.2f, 1.6f, 1.0f - (0.32f * transientMotionDb));
-            return clampDynamicEqThreshold(bandRmsDb + 5.6f - (0.62f * rangeDb) + transientOffsetDb + offsetDb);
+            return clampDynamicEqThreshold(bandRmsDb + 4.8f - (1.35f * rangeDb) + transientOffsetDb + offsetDb);
         }
 
         float computeBandControl(float crestDb, float extraBias)
@@ -315,11 +315,10 @@ namespace oxygen
                 auto& rangeDb = params.dynamicEqRanges[(size_t) band];
                 rangeDb = juce::jlimit(0.0f, dynamicRangeLimits[(size_t) band], rangeDb);
 
-                // The adaptive detector now follows programme peaks more closely.
-                // Keep its threshold above the long-term band energy so it catches
-                // resonances without continuously hollowing out the mix.
+                // The proportional detector measures sine-referenced power.
+                // Reserve more headroom for bands with weak resonance evidence.
                 const float naturalThresholdDb = features.bandRmsDb[(size_t) band]
-                                               + 5.8f - (0.30f * rangeDb);
+                                               + 4.8f - (1.20f * rangeDb);
                 params.dynamicEqThresholds[(size_t) band] = clampDynamicEqThreshold(
                     juce::jmax(params.dynamicEqThresholds[(size_t) band], naturalThresholdDb));
             }
@@ -330,14 +329,16 @@ namespace oxygen
             std::array<float*, 4> ratios {
                 &params.lowRatio, &params.lowMidRatio, &params.highMidRatio, &params.highRatio
             };
-            const std::array<float, 4> thresholdHeadroomDb { 4.0f, 4.2f, 4.5f, 4.8f };
+            // Use the measured energy of each band. An absolute -18 dB floor
+            // can sit above every peak of a quiet mix, especially in the highs.
+            const std::array<float, 4> thresholdHeadroomDb { -2.0f, -1.8f, -1.5f, -1.0f };
             const std::array<float, 4> ratioLimits = isReferenceMatch
                 ? std::array<float, 4> { 1.65f, 1.58f, 1.48f, 1.38f }
                 : std::array<float, 4> { 1.46f, 1.40f, 1.34f, 1.28f };
 
             for (int band = 0; band < 4; ++band)
             {
-                *thresholds[(size_t) band] = juce::jlimit(-22.0f, -5.0f,
+                *thresholds[(size_t) band] = juce::jlimit(-54.0f, -6.0f,
                     juce::jmax(*thresholds[(size_t) band],
                                features.bandRmsDb[(size_t) band] + thresholdHeadroomDb[(size_t) band]));
                 *ratios[(size_t) band] = juce::jlimit(1.0f, ratioLimits[(size_t) band],
@@ -416,16 +417,16 @@ namespace oxygen
             return (weightTotal > 0.0f) ? (weightedBoost / weightTotal) : 0.0f;
         }
 
-        float computeCompressionDensityScore(const MasteringParameters& params)
+        float computeCompressionDensityScore(const MasteringParameters& params, const AnalysisFeatures& source)
         {
             const float lowDensity = juce::jmax(0.0f, params.lowRatio - 1.55f)
-                                   + juce::jmax(0.0f, -params.lowThresh - 16.0f) * 0.12f;
+                                   + juce::jmax(0.0f, source.bandRmsDb[0] - params.lowThresh) * 0.12f;
             const float lowMidDensity = juce::jmax(0.0f, params.lowMidRatio - 1.45f)
-                                      + juce::jmax(0.0f, -params.lowMidThresh - 15.0f) * 0.12f;
+                                      + juce::jmax(0.0f, source.bandRmsDb[1] - params.lowMidThresh) * 0.12f;
             const float highMidDensity = juce::jmax(0.0f, params.highMidRatio - 1.35f)
-                                       + juce::jmax(0.0f, -params.highMidThresh - 14.0f) * 0.10f;
+                                       + juce::jmax(0.0f, source.bandRmsDb[2] - params.highMidThresh) * 0.10f;
             const float highDensity = juce::jmax(0.0f, params.highRatio - 1.30f)
-                                    + juce::jmax(0.0f, -params.highThresh - 13.0f) * 0.10f;
+                                    + juce::jmax(0.0f, source.bandRmsDb[3] - params.highThresh) * 0.10f;
 
             return (lowDensity * 0.30f)
                  + (lowMidDensity * 0.28f)
@@ -440,7 +441,7 @@ namespace oxygen
         {
             const float outputTrimDb = juce::Decibels::gainToDecibels(juce::jmax(params.outputGain, 1.0e-4f));
             const float positiveEqBoostDb = computeWeightedPositiveEqBoostDb(params.eqBandGains);
-            const float compressionDensity = computeCompressionDensityScore(params);
+            const float compressionDensity = computeCompressionDensityScore(params, sourceFeatures);
             const float widthLift = (juce::jmax(0.0f, params.lowMidWidth - 1.04f) * 0.24f)
                                   + (juce::jmax(0.0f, params.highMidWidth - 1.10f) * 0.62f)
                                   + (juce::jmax(0.0f, params.highWidth - 1.18f) * 0.86f);
@@ -642,7 +643,6 @@ namespace oxygen
                 std::array<double, 4> frameMacroBandEnergy {};
                 std::array<int, 4> frameMacroBandBinCount {};
                 std::array<double, 3> frameBalanceEnergy {};
-                std::array<int, 3> frameBalanceBinCount {};
                 double frameMeanSquare = 0.0;
 
                 for (int i = 0; i < fftSize; ++i)
@@ -702,17 +702,14 @@ namespace oxygen
                     if (freq < 120.0f)
                     {
                         frameBalanceEnergy[0] += energy;
-                        ++frameBalanceBinCount[0];
                     }
                     else if (freq < 4000.0f)
                     {
                         frameBalanceEnergy[1] += energy;
-                        ++frameBalanceBinCount[1];
                     }
                     else if (freq >= 4000.0f)
                     {
                         frameBalanceEnergy[2] += energy;
-                        ++frameBalanceBinCount[2];
                     }
 
                     while (bandIndex + 1 < (size_t) eqBandCount && freq >= eqBandEdges[bandIndex + 1])
@@ -730,9 +727,9 @@ namespace oxygen
                 {
                     return count > 0 ? energy / static_cast<double>(count) : 1.0e-12;
                 };
-                lowEnergy += meanEnergy(frameBalanceEnergy[0], frameBalanceBinCount[0]) * frameWeight;
-                midEnergy += meanEnergy(frameBalanceEnergy[1], frameBalanceBinCount[1]) * frameWeight;
-                highEnergy += meanEnergy(frameBalanceEnergy[2], frameBalanceBinCount[2]) * frameWeight;
+                lowEnergy += frameBalanceEnergy[0] * frameWeight;
+                midEnergy += frameBalanceEnergy[1] * frameWeight;
+                highEnergy += frameBalanceEnergy[2] * frameWeight;
 
                 std::array<float, eqBandCount> frameBandDb {};
                 for (int band = 0; band < eqBandCount; ++band)
@@ -770,11 +767,14 @@ namespace oxygen
             }
 
             const double normalizationWeight = juce::jmax(1.0e-9, spectralWeightSum);
-            const float lowDb = meanSquareToDbSafe(lowEnergy / normalizationWeight);
-            const float midDb = meanSquareToDbSafe(midEnergy / normalizationWeight);
-            const float highDb = meanSquareToDbSafe(highEnergy / normalizationWeight);
-            features.lowVsMidDb = lowDb - midDb;
-            features.highVsMidDb = highDb - midDb;
+            // Compare power per octave. Averaging linear FFT bins systematically
+            // labelled a normal musical slope as excess bass and missing treble.
+            const float lowDb = meanSquareToDbSafe(lowEnergy / (normalizationWeight * std::log2(120.0 / 20.0)));
+            const float midDb = meanSquareToDbSafe(midEnergy / (normalizationWeight * std::log2(4000.0 / 120.0)));
+            const float highDb = meanSquareToDbSafe(highEnergy / (normalizationWeight * std::log2(maxAnalysisFreq / 4000.0f)));
+            // Leave room for bass fundamentals and the natural HF roll-off.
+            features.lowVsMidDb = juce::jlimit(-9.0f, 9.0f, lowDb - midDb - 1.0f);
+            features.highVsMidDb = juce::jlimit(-9.0f, 9.0f, highDb - midDb + 7.0f);
 
             std::array<float, eqBandCount> bandDb {};
             for (int band = 0; band < eqBandCount; ++band)
@@ -1117,7 +1117,10 @@ namespace oxygen
             score += normalizedDifference(features.lowVsMidDb, pattern.lowVsMidDb, 3.0f) * 1.15f;
             score += normalizedDifference(features.highVsMidDb, pattern.highVsMidDb, 3.0f) * 1.25f;
             score += normalizedDifference(features.crestDb, pattern.crestDb, 5.0f) * 1.10f;
-            score += normalizedDifference(features.integratedLufs, pattern.gatedRmsDb, 4.0f) * 1.20f;
+            // Recording gain is arbitrary on a premaster. Compare the balance of
+            // sustained and percussive energy instead of the absolute input level.
+            const float crestSlope = features.bandCrestDb[2] - features.bandCrestDb[0];
+            score += normalizedDifference(crestSlope, pattern.bandCrestDb[2] - pattern.bandCrestDb[0], 5.0f) * 0.45f;
             score += normalizedDifference(features.sideRatio, pattern.sideRatio, 0.22f) * 0.95f;
             score += normalizedDifference(features.stereoCorrelation, pattern.stereoCorrelation, 0.30f) * 0.90f;
 
@@ -1184,10 +1187,29 @@ namespace oxygen
                 }
             }
 
-            const bool lowConfidence = bestScore > 5.6f;
-            const bool ambiguous = (secondBestScore - bestScore) < 0.28f;
-            if (lowConfidence || ambiguous)
+            // For ambiguous subgenres, use broad acoustic cues rather than
+            // assigning a precise style from a single spectral tilt.
+            if (bestScore > 5.6f || secondBestScore - bestScore < 0.28f)
+            {
+                const float bass = features.bandRmsDb[0] - features.bandRmsDb[1];
+                const float brilliance = features.bandRmsDb[3] - features.bandRmsDb[1];
+                const bool centredBass = features.bandCorrelation[0] > 0.85f;
+                if (features.stereoCorrelation < 0.55f && brilliance < -20.0f)
+                    return AssistantGenre::Cinematic;
+                if (bass > 2.5f && centredBass && brilliance > -14.0f)
+                    return AssistantGenre::Electronic;
+                if (bass < -3.0f && features.stereoCorrelation < 0.6f)
+                    return AssistantGenre::PopAcoustic;
+                if (bass < -4.0f && features.crestDb > 12.0f)
+                    return AssistantGenre::Acoustic;
+                const float presence = features.bandRmsDb[2] - features.bandRmsDb[1];
+                if (presence > -4.5f && features.stereoCorrelation < 0.85f)
+                    return AssistantGenre::Rock;
+                if (bass > -2.0f && centredBass && features.stereoCorrelation > 0.9f
+                    && features.bandCrestDb[0] < features.bandCrestDb[2] && brilliance > -14.0f)
+                    return AssistantGenre::HipHop;
                 return AssistantGenre::Universal;
+            }
 
             return bestGenre;
         }
@@ -1300,14 +1322,14 @@ namespace oxygen
                                                  const AssistantContext& requested,
                                                  bool& usedAutoDetection)
         {
-            usedAutoDetection = (requested.genre == AssistantGenre::Universal
-                              && requested.direction == ArtisticDirection::Balanced);
+            usedAutoDetection = requested.genre == AssistantGenre::Universal;
             if (!usedAutoDetection)
                 return requested;
 
-            AssistantContext detected;
+            auto detected = requested;
             detected.genre = detectGenreHeuristically(features);
-            detected.direction = detectDirectionHeuristically(features, detected.genre);
+            if (requested.direction == ArtisticDirection::Balanced)
+                detected.direction = detectDirectionHeuristically(features, detected.genre);
             return detected;
         }
 
@@ -1764,6 +1786,8 @@ namespace oxygen
         const float lowTrim = juce::jlimit(0.0f, 2.0f, (0.35f * lowOverhang) + (0.30f * mudEvidence));
         if (lowTrim > 0.0f)
         {
+            if (effectiveContext.direction != ArtisticDirection::Transparent)
+                addEqGain(params, 0, -0.22f * juce::jmin(lowTrim, lowOverhang));
             addEqGain(params, 1, -0.18f * lowTrim);
             addEqGain(params, 2, -0.32f * lowTrim);
             addEqGain(params, 3, -0.28f * lowTrim);
@@ -1819,6 +1843,16 @@ namespace oxygen
                                          - (0.08f * topOverhang));
         if (airLift > 0.05f)
         {
+            // Spread a broad treble deficit across the upper bands. Avoid
+            // lifting the presence region when it already sounds harsh.
+            if (effectiveContext.direction != ArtisticDirection::Transparent)
+            {
+                const float lift = airLift / (1.0f + harshEvidence);
+                addEqGain(params, 10, 0.10f * lift);
+                addEqGain(params, 11, 0.20f * lift);
+                addEqGain(params, 12, 0.10f * lift);
+                addEqGain(params, 13, 0.08f * lift);
+            }
             addEqGain(params, 12, 0.22f * airLift);
             addEqGain(params, 13, 0.26f * airLift);
             addEqGain(params, 14, 0.10f * airLift);
@@ -1902,26 +1936,26 @@ namespace oxygen
                                                                   (0.12f * topOverhang)
                                                                 + (0.14f * airOpportunity)));
 
-        params.lowThresh = juce::jlimit(-18.0f, -6.0f,
-                                        features.bandRmsDb[0] + 5.2f - (2.0f * lowControl));
+        params.lowThresh = juce::jlimit(-54.0f, -6.0f,
+                                        features.bandRmsDb[0] + 1.0f - (2.0f * lowControl));
         params.lowRatio = 1.08f + (0.28f * lowControl);
         params.lowAttack = 38.0f - (8.0f * lowControl);
         params.lowRelease = 196.0f - (22.0f * lowControl);
 
-        params.lowMidThresh = juce::jlimit(-18.0f, -6.0f,
-                                           features.bandRmsDb[1] + 5.3f - (1.9f * lowMidControl));
+        params.lowMidThresh = juce::jlimit(-54.0f, -6.0f,
+                                           features.bandRmsDb[1] + 1.2f - (1.9f * lowMidControl));
         params.lowMidRatio = 1.08f + (0.25f * lowMidControl);
         params.lowMidAttack = 27.0f - (6.0f * lowMidControl);
         params.lowMidRelease = 166.0f - (16.0f * lowMidControl);
 
-        params.highMidThresh = juce::jlimit(-18.0f, -6.0f,
-                                            features.bandRmsDb[2] + 5.5f - (1.8f * highMidControl));
+        params.highMidThresh = juce::jlimit(-54.0f, -6.0f,
+                                            features.bandRmsDb[2] + 1.5f - (1.8f * highMidControl));
         params.highMidRatio = 1.06f + (0.21f * highMidControl);
         params.highMidAttack = 12.0f - (2.8f * highMidControl);
         params.highMidRelease = 134.0f - (14.0f * highMidControl);
 
-        params.highThresh = juce::jlimit(-18.0f, -6.0f,
-                                         features.bandRmsDb[3] + 5.8f - (1.6f * highControl));
+        params.highThresh = juce::jlimit(-54.0f, -6.0f,
+                                         features.bandRmsDb[3] + 1.8f - (1.6f * highControl));
         params.highRatio = 1.04f + (0.17f * highControl);
         params.highAttack = 7.0f - (1.5f * highControl);
         params.highRelease = 112.0f - (10.0f * highControl);
@@ -1959,10 +1993,10 @@ namespace oxygen
             params.highMidRatio = pullTowards(params.highMidRatio, 1.10f, 0.60f * recoveryAmount);
             params.highRatio = pullTowards(params.highRatio, 1.06f, 0.60f * recoveryAmount);
 
-            params.lowThresh = pullTowards(params.lowThresh, -11.2f, 0.45f * recoveryAmount);
-            params.lowMidThresh = pullTowards(params.lowMidThresh, -10.8f, 0.45f * recoveryAmount);
-            params.highMidThresh = pullTowards(params.highMidThresh, -10.2f, 0.50f * recoveryAmount);
-            params.highThresh = pullTowards(params.highThresh, -9.8f, 0.50f * recoveryAmount);
+            params.lowThresh = pullTowards(params.lowThresh, features.bandRmsDb[0] + 6.0f, 0.45f * recoveryAmount);
+            params.lowMidThresh = pullTowards(params.lowMidThresh, features.bandRmsDb[1] + 6.0f, 0.45f * recoveryAmount);
+            params.highMidThresh = pullTowards(params.highMidThresh, features.bandRmsDb[2] + 6.0f, 0.50f * recoveryAmount);
+            params.highThresh = pullTowards(params.highThresh, features.bandRmsDb[3] + 6.0f, 0.50f * recoveryAmount);
 
             params.lowAttack = juce::jmin(46.0f, params.lowAttack + (8.0f * recoveryAmount));
             params.lowMidAttack = juce::jmin(34.0f, params.lowMidAttack + (6.0f * recoveryAmount));
@@ -2062,7 +2096,9 @@ namespace oxygen
 
         const float minEqIntensity = effectiveContext.direction == ArtisticDirection::Transparent
                                    ? directionTuning.eqScale : 0.95f;
-        eqIntensity = juce::jlimit(minEqIntensity, 2.65f, eqIntensity);
+        if (!mostlyBalanced && effectiveContext.direction != ArtisticDirection::Transparent)
+            eqIntensity *= 1.0f + 0.35f * juce::jlimit(0.0f, 1.0f, (eqSeverity - 1.65f) / 3.0f);
+        eqIntensity = juce::jlimit(minEqIntensity, 3.2f, eqIntensity);
 
         for (auto& gainDb : params.eqBandGains)
         {
@@ -2372,6 +2408,9 @@ namespace oxygen
         // Instantiate the same processors and starting settings as the captured
         // session. All calibration and parameter changes are private to this job.
         params.previewRack = std::move(snapshot);
+        // The detector follows the signal *after* upstream EQ. Leave room
+        // for its boosts so the compressor doesn't undo the tonal correction.
+        bool upstreamEq = false;
         const float baseTrim = params.outputGain;
         params.maximizerThreshold = 0.0f;
         for (size_t i = 0; i < count; ++i)
@@ -2379,6 +2418,24 @@ namespace oxygen
             check();
             const auto* saved = params.previewRack ? &(*params.previewRack)[i] : nullptr;
             auto module = copyModule(saved ? saved->catalogueIndex : i, saved);
+            if (module->getBypassParameter()->getValue() < 0.5f)
+            {
+                if (dynamic_cast<EqualizerModule*>(module.get()))
+                    upstreamEq = true;
+                if (upstreamEq && dynamic_cast<MultibandCompressorModule*>(module.get()))
+                {
+                    std::array<float, 4> boost {};
+                    for (int band = 0; band < eqBandCount; ++band)
+                    {
+                        auto& peak = boost[(size_t) mapEqBandToMacroBand(band)];
+                        peak = std::max(peak, params.eqBandGains[(size_t) band]);
+                    }
+                    params.lowThresh = std::min(-6.0f, params.lowThresh + boost[0]);
+                    params.lowMidThresh = std::min(-6.0f, params.lowMidThresh + boost[1]);
+                    params.highMidThresh = std::min(-6.0f, params.highMidThresh + boost[2]);
+                    params.highThresh = std::min(-6.0f, params.highThresh + boost[3]);
+                }
+            }
             applyParametersToModule(module.get(), params);
             module->setPlayConfigDetails(channels, channels, sampleRate, blockSize);
             module->prepareToPlay(sampleRate, blockSize);
@@ -2559,6 +2616,129 @@ namespace oxygen
             params.usedAnalysis = false;
     }
 
+    // Measure contrast on identical 200 ms windows of the input and the
+    // latency-aligned preview. Ignore silence and very short captures.
+    static float contrastDb(const juce::AudioBuffer<float>& audio, double rate,
+                            const InferenceEngine::CancellationCheck& cancel)
+    {
+        const int length = juce::jmax(1, juce::roundToInt(rate * 0.2));
+        std::vector<float> levels;
+        for (int n = 0; n + length <= audio.getNumSamples(); n += length)
+        {
+            checkCancellation(cancel);
+            float energy = 0;
+            for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+                energy += juce::square(audio.getRMSLevel(ch, n, length));
+            levels.push_back(10.0f * std::log10(energy + 1.0e-14f));
+        }
+        if (levels.size() < 10) return 0;
+        std::sort(levels.begin(), levels.end());
+        const auto start = std::lower_bound(levels.begin(), levels.end(), levels.back() - 35.0f);
+        const auto span = levels.end() - start - 1;
+        if (span < 9) return 0;
+        const auto quantile = [&](int decile)
+        {
+            const auto index = span * decile;
+            return juce::jmap((float) (index % 10) * 0.1f, start[index / 10], start[index / 10 + 1]);
+        };
+        return quantile(9) - quantile(1);
+    }
+
+    static float safeIntensity(float value)
+    {
+        return std::isfinite(value) ? juce::jlimit(0.0f, 1.5f, value) : 1.0f;
+    }
+
+    static void shapeDynamics(MasteringParameters& p, const AnalysisFeatures& f, float intensity)
+    {
+        // Keep the soft knee off the sustained body. Reduce the slope more
+        // on high-crest material. Quantisation to 1:1 is intentional.
+        const float strength = intensity * juce::jlimit(0.20f, 0.55f, (19.0f - f.crestDb) / 15.0f);
+        std::array<float*, 4> ratios { &p.lowRatio, &p.lowMidRatio, &p.highMidRatio, &p.highRatio };
+        std::array<float*, 4> thresholds { &p.lowThresh, &p.lowMidThresh, &p.highMidThresh, &p.highThresh };
+        for (size_t i = 0; i < ratios.size(); ++i)
+        {
+            *ratios[i] = 1.0f + std::min(0.25f, (*ratios[i] - 1.0f) * strength);
+            *thresholds[i] = std::max(*thresholds[i], std::min(-6.0f, f.bandRmsDb[i] + 1.5f));
+            p.dynamicEqRanges[i] = std::min(4.0f, p.dynamicEqRanges[i] * intensity);
+        }
+        for (auto* width : { &p.lowWidth, &p.lowMidWidth, &p.highMidWidth, &p.highWidth })
+            *width = 1.0f + (*width - 1.0f) * std::min(intensity, 1.25f);
+        p.maximizerMode = transparentMaximizerMode;
+    }
+
+    // Reserve room for peaks outside the excerpt. A loud guide must not
+    // dictate the amount of limiting needed to reproduce its tonal balance.
+    static float dynamicTarget(const AnalysisFeatures& f, float ceiling)
+    {
+        // Preserve the peak-to-loudness ratio, except for isolated outliers.
+        const float isolated = juce::jlimit(0.0f, 3.5f, (f.truePeakDb - f.typicalPeakDb - 5.0f) * 3.5f);
+        return ceiling - 1.4f - (f.truePeakDb - isolated - getProgramLoudnessDb(f));
+    }
+
+    static std::shared_ptr<const AssistantRackState> suggestColour(
+        MasteringParameters& p, const AnalysisFeatures& f, const AssistantContext& style,
+        std::shared_ptr<const AssistantRackState> rack)
+    {
+        // Never rebuild a custom chain or overwrite a user's existing insert.
+        if (!style.suggestInsert || !rack || rack->size() != coreModuleCount || style.intensity <= 0.0f)
+            return rack;
+        for (size_t i = 0; i < rack->size(); ++i)
+            if (rack->at(i).catalogueIndex != i || copyModule(i, &rack->at(i))->getBypassParameter()->getValue() >= 0.5f)
+                return rack;
+
+        const auto direction = style.direction;
+        const bool punch = direction == ArtisticDirection::Punchy || direction == ArtisticDirection::Aggressive;
+        const bool warm = direction == ArtisticDirection::Warm;
+        const bool dark = f.bandRmsDb[3] < f.bandRmsDb[1] - 14.0f;
+        const bool masked = f.bandRmsDb[2] < f.bandRmsDb[1] - 6.0f;
+        const juce::String id = warm ? "vintageTape" : punch ? "impact" : dark ? "exciter"
+                              : masked ? "clarity" : f.crestDb > 11.0f ? "impact" : "";
+        if (id.isEmpty() || direction == ArtisticDirection::Transparent)
+            return rack;
+        const auto slot = std::find_if(moduleCatalogue.begin(), moduleCatalogue.end(),
+                                       [&](const auto& entry) { return id == entry.automationID; });
+        if (slot == moduleCatalogue.end()) return rack;
+        auto module = slot->create();
+        auto& state = dynamic_cast<OptionalModule&>(*module).apvts;
+        const auto set = [&](const char* key, float value)
+        {
+            auto* control = state.getParameter(key);
+            control->setValueNotifyingHost(control->convertTo0to1(value));
+        };
+        set("Bypass", 0);
+        const float amount = safeIntensity(style.intensity);
+        if (id == "impact")
+        {
+            set("LowAmount", 4 * amount);
+            set("LowMidAmount", 5 * amount);
+            set("HighMidAmount", (punch ? 9 : 6) * amount);
+            set("HighAmount", 4 * amount);
+        }
+        else if (id == "clarity") set("Amount", 18 * amount);
+        else if (id == "exciter")
+        {
+            set("Bands", 1);
+            set("Band3Amount", 2 * amount);
+            set("Band4Amount", 3 * amount);
+            set("Band3Mix", 22);
+            set("Band4Mix", 24);
+        }
+        else
+        {
+            set("InputDrive", 2 * amount);
+            set("Harmonics", 1.5f * amount);
+        }
+        auto& insert = p.proposedInsert.emplace();
+        insert.catalogueIndex = (size_t) (slot - moduleCatalogue.begin());
+        for (auto* control : module->getParameters())
+            insert.normalisedValues.push_back(control->getValue());
+        p.insertName = module->getName();
+        auto preview = std::make_shared<AssistantRackState>(*rack);
+        preview->insert(preview->begin() + 4, insert);
+        return preview;
+    }
+
     MasteringParameters InferenceEngine::predict(const juce::AudioBuffer<float>& recentAudio,
                                                  double sampleRate,
                                                  const AssistantContext& context,
@@ -2589,13 +2769,42 @@ namespace oxygen
         const float peakBasedTarget = params.maximizerCeiling - std::max(8.0f, peakToLoudness - dynamicAllowance);
         const float styleTarget = juce::jmin(genre.targetLoudnessDb + direction.loudnessBiasDb,
                                              resolved.genre == AssistantGenre::Universal ? -12.0f : -9.5f);
-        const float target = automatic ? juce::jlimit(-24.0f, -9.5f, std::min(styleTarget, peakBasedTarget))
+        const float target = automatic ? juce::jlimit(-30.0f, -9.5f, std::min({ styleTarget, peakBasedTarget,
+                                              dynamicTarget(features, params.maximizerCeiling) }))
                                        : juce::jlimit(-24.0f, -9.0f, *context.targetLufs);
         const float transparentBudget = juce::jmap(juce::jlimit(0.0f, 1.0f, (peakToLoudness - 8.0f) / 4.0f),
                                                    1.0f, 1.7f);
         const float budget = preserveDynamics ? 1.0f : transparent ? (automatic ? transparentBudget : 1.0f)
                                                                   : (features.crestDb < 7.0f ? 1.2f : 2.5f);
-        calibrateLoudness(params, recentAudio, sampleRate, target, budget, shouldCancel, std::move(rack));
+        const float intensity = safeIntensity(context.intensity);
+        shapeDynamics(params, features, intensity);
+        params.profile = genreToString(resolved.genre);
+        for (auto& gain : params.eqBandGains)
+            gain = juce::jlimit(-4.2f, 4.2f, intensity * gain);
+        auto preview = suggestColour(params, features, resolved, rack);
+        const float contrast = contrastDb(recentAudio, sampleRate, shouldCancel);
+        float measured = 0;
+        auto candidate = params;
+        const auto measure = [&](const auto& audio) { measured = contrastDb(audio, sampleRate, shouldCancel); };
+        calibrateLoudness(params, recentAudio, sampleRate, target, automatic ? 0.45f : budget, shouldCancel, preview, measure);
+        if (params.previewLufs && contrast - measured > 0.65f)
+        {
+            // A bass cut can flatten the arrangement even without limiting.
+            // Verify a lighter curve through the whole chain before accepting it.
+            const float scale = juce::jlimit(0.25f, 0.8f, 0.6f / (contrast - measured));
+            for (auto& db : candidate.eqBandGains) db *= scale;
+            for (auto& range : candidate.dynamicEqRanges) range *= scale;
+            candidate.lowRatio = candidate.lowMidRatio = candidate.highMidRatio = candidate.highRatio = 1;
+            candidate.proposedInsert.reset();
+            candidate.insertName.clear();
+            const auto firstContrast = measured;
+            calibrateLoudness(candidate, recentAudio, sampleRate, target, automatic ? 0.45f : budget,
+                              shouldCancel, rack, measure);
+            if (candidate.previewLufs && measured > firstContrast
+                && *candidate.previewTruePeakDb <= std::max(*params.previewTruePeakDb, params.maximizerCeiling) + 0.02f)
+                params = std::move(candidate);
+        }
+        params.previewRack = std::move(rack);
         return params;
     }
 
@@ -2605,7 +2814,8 @@ namespace oxygen
                                                         double referenceSampleRate,
                                                         const CancellationCheck& shouldCancel,
                                                         float eqAmount, float smoothingOctaves,
-                                                        std::shared_ptr<const AssistantRackState> rack)
+                                                        std::shared_ptr<const AssistantRackState> rack,
+                                                        float intensity)
     {
         juce::ScopedNoDenormals noDenormals;
         bool hasActiveInsert = false;
@@ -2655,9 +2865,17 @@ namespace oxygen
                 (referenceDeltaDb[i] - levelOffset) * edge
                     * (0.72f + 0.20f * referenceMatch.tonalConfidence));
         }
-        smoothReferenceDifferences(referenceDeltaDb, referenceWeights, smoothingOctaves);
+        // Unrelated arrangements often have isolated peaks on different notes.
+        // Match their broad envelope instead of copying individual resonances.
+        const float mismatch = computeEqProfileDistance(sourceFeatures.eqBandProfileDb,
+                                                         referenceFeatures.eqBandProfileDb);
+        const float adaptive = juce::jlimit(0.0f, 0.8f, (mismatch - 2.0f) * 0.23f);
+        const float smoothing = std::max(adaptive, std::isfinite(smoothingOctaves) ? smoothingOctaves : 0.0f);
+        smoothReferenceDifferences(referenceDeltaDb, referenceWeights, smoothing);
         auto fittedReferenceEq = dsp::fitEqResponse(referenceDeltaDb, referenceWeights, sourceSampleRate);
-        const float amount = std::isfinite(eqAmount) ? juce::jlimit(0.0f, 1.0f, eqAmount) : 1.0f;
+        const float confidenceScale = juce::jlimit(0.30f, 1.0f,
+            (referenceMatch.overallConfidence - 0.15f) / 0.23f);
+        const float amount = safeIntensity(intensity) * confidenceScale * (std::isfinite(eqAmount) ? juce::jlimit(0.0f, 1.0f, eqAmount) : 1.0f);
         // The main rack also changes the spectrum after the graphic EQ (most
         // notably through compression and limiting). Refine against its output
         // even without inserts, provided the initial comparison calls for EQ.
@@ -2737,7 +2955,8 @@ namespace oxygen
                                                     juce::jlimit(0.52f, 0.92f, (safeReferenceCrest - 4.5f) / 3.6f)
                                                         * referenceMatch.glueWeight * assertiveBlend);
 
-        auto matchBandCompression = [&compressionGuard, &referenceMatch, assertiveBlend] (float sourceBandCrest,
+        const float levelDifference = referenceProgramLoudnessDb - sourceProgramLoudnessDb;
+        auto matchBandCompression = [&compressionGuard, &referenceMatch, assertiveBlend, levelDifference] (float sourceBandCrest,
                                                                                            float referenceBandCrest,
                                                                                            float sourceBandRms,
                                                                                            float referenceBandRms,
@@ -2756,7 +2975,7 @@ namespace oxygen
         {
             const float safeBandReferenceCrest = juce::jmax(referenceBandCrest, 5.4f);
             float densityNeed = ((sourceBandCrest - safeBandReferenceCrest) * 0.28f)
-                              + ((referenceBandRms - sourceBandRms) * 0.11f);
+                              + ((referenceBandRms - sourceBandRms - levelDifference) * 0.11f);
             densityNeed *= compressionGuard;
 
             if (densityNeed > 0.0f)
@@ -2930,10 +3149,6 @@ namespace oxygen
         params.lowMidRatio = juce::jlimit(1.0f, 1.58f, params.lowMidRatio);
         params.highMidRatio = juce::jlimit(1.0f, 1.48f, params.highMidRatio);
         params.highRatio = juce::jlimit(1.0f, 1.38f, params.highRatio);
-        params.lowThresh = juce::jlimit(-24.0f, -6.0f, params.lowThresh);
-        params.lowMidThresh = juce::jlimit(-24.0f, -6.0f, params.lowMidThresh);
-        params.highMidThresh = juce::jlimit(-24.0f, -6.0f, params.highMidThresh);
-        params.highThresh = juce::jlimit(-24.0f, -6.0f, params.highThresh);
         params.lowWidth = juce::jlimit(0.50f, 0.95f, params.lowWidth);
         params.lowMidWidth = juce::jlimit(0.88f, 1.12f, params.lowMidWidth);
         params.highMidWidth = juce::jlimit(0.94f, 1.20f, params.highMidWidth);
@@ -2951,20 +3166,25 @@ namespace oxygen
                                                             params.maximizerRelease);
 
         params.maximizerCeiling = juce::jmin(params.maximizerCeiling, -1.0f);
-        const float target = juce::jlimit(-20.0f, -9.0f, referenceProgramLoudnessDb);
-        const float budget = sourceFeatures.crestDb < 7.0f ? 1.2f : 2.8f;
+        shapeDynamics(params, sourceFeatures, safeIntensity(intensity));
+        const float target = std::min(juce::jlimit(-20.0f, -9.0f, referenceProgramLoudnessDb),
+                                      dynamicTarget(sourceFeatures, params.maximizerCeiling));
+        const float budget = 0.45f;
         if (!refineFinalSpectrum)
         {
             calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
             return params;
         }
 
-        // One bounded residual correction on the complete active chain. Choose
+        // Up to two bounded corrections on the complete active chain. Choose
         // the full-strength curve before scaling it by the user's EQ amount.
         const auto targetSpectrum = renderedBandProfile(referenceAudio, referenceSampleRate, sharedBandwidth, shouldCancel);
         BandProfile outputSpectrum {}, residual {};
+        const float inputContrast = contrastDb(sourceAudio, sourceSampleRate, shouldCancel);
+        float measuredContrast = 0;
         const auto record = [&](const juce::AudioBuffer<float>& output)
         {
+            measuredContrast = contrastDb(output, sourceSampleRate, shouldCancel);
             outputSpectrum = renderedBandProfile(output, sourceSampleRate, sharedBandwidth, shouldCancel);
         };
         auto best = params;
@@ -2980,29 +3200,37 @@ namespace oxygen
             if (eqBandCenters[i] <= sharedBandwidth)
                 feedbackWeights[i] = juce::jlimit(0.0f, 1.0f, (support + 50.0f) / 6.0f);
         }
-        const float initialError = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
-        if (initialError > 0.25f)
+        float bestContrast = measuredContrast;
+        float bestError = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
+        const float loudnessTolerance = std::abs(*best.previewLufs - target) + 0.75f;
+        // Repeated fitting against an unsmoothed target would undo the
+        // smoothing selected by the user.
+        const int passes = smoothing > 0.0f ? 1 : 2;
+        for (int pass = 0; pass < passes && bestError > 0.20f; ++pass)
         {
-            smoothReferenceDifferences(residual, feedbackWeights, smoothingOctaves);
+            smoothReferenceDifferences(residual, feedbackWeights, smoothing);
             const auto correction = dsp::fitEqResponse(residual, feedbackWeights, sourceSampleRate);
             auto refined = params;
             for (size_t i = 0; i < correction.size(); ++i)
-                refined.eqBandGains[i] = juce::jlimit(-4.2f, 4.2f, fittedReferenceEq[i]
+                refined.eqBandGains[i] = juce::jlimit(-4.2f, 4.2f, best.eqBandGains[i]
                                                 + juce::jlimit(-2.5f, 2.5f, correction[i] * 0.75f));
             calibrateLoudness(refined, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
-            if (refined.previewLufs)
-            {
-                const float error = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
-                const float loudnessTolerance = std::abs(*best.previewLufs - target) + 0.75f;
-                if (error + 0.05f < initialError && std::abs(*refined.previewLufs - target) <= loudnessTolerance
-                    && *refined.previewTruePeakDb <= std::max(params.maximizerCeiling, *best.previewTruePeakDb) + 0.02f)
-                    best = std::move(refined);
-            }
+            if (!refined.previewLufs)
+                break;
+            const float error = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
+            if (error + 0.05f >= bestError || std::abs(*refined.previewLufs - target) > loudnessTolerance
+                || *refined.previewTruePeakDb > std::max(params.maximizerCeiling, *best.previewTruePeakDb) + 0.02f)
+                break;
+            bestError = error;
+            bestContrast = measuredContrast;
+            best = std::move(refined);
         }
-        if (amount >= 1.0f)
+        const float loss = inputContrast - bestContrast;
+        const float protectedAmount = loss > 0.65f ? amount * juce::jlimit(0.35f, 1.0f, 0.65f / loss) : amount;
+        if (juce::exactlyEqual(protectedAmount, 1.0f))
             return best;
         for (size_t i = 0; i < params.eqBandGains.size(); ++i)
-            params.eqBandGains[i] = amount * best.eqBandGains[i];
+            params.eqBandGains[i] = protectedAmount * best.eqBandGains[i];
         calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
         return params;
     }

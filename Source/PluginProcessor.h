@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include "AI/InferenceEngine.h"
+#include "DSP/MatchedMonitor.h"
 #include "GUI/AudioBufferQueue.h"
 #include <array>
 #include <functional>
@@ -99,6 +100,8 @@ public:
     void moveModuleDown(int index);
     using RackNodes = std::vector<juce::AudioProcessorGraph::Node::Ptr>;
     RackNodes getModuleNodes() const;
+    oxygen::dsp::MatchedMonitor monitor;
+    std::atomic<int> uiScalePercent { 100 };
     juce::StringArray getAvailableModules() const;
     bool insertModule(const juce::String& name);
     bool removeModule(const juce::String& name);
@@ -119,7 +122,8 @@ public:
     bool hasLoadedReferenceAudio() const;
     juce::String getLoadedReferenceName() const;
     bool createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
-        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {}, float eqAmount = 1.0f, float smoothingOctaves = 0.0f);
+        const oxygen::InferenceEngine::CancellationCheck& shouldCancel = {}, float eqAmount = 1.0f, float smoothingOctaves = 0.0f,
+        float intensity = 1.0f);
     void resetAssistantAnalysisCapture();
     bool hasAssistantCapturedSignal() const;
     double getAssistantCaptureSeconds() const;
@@ -164,7 +168,7 @@ private:
     std::shared_ptr<std::atomic<bool>> assistantCancellation;
 
     juce::StringArray getCurrentModuleOrder() const;
-    void applyModuleOrder(const juce::StringArray& savedOrder);
+    void applyModuleOrder(const juce::StringArray& savedOrder, bool restoreDefaults);
     void notifyGraphChanged();
     std::shared_ptr<const oxygen::AssistantRackState> captureAssistantRack() const;
     void applyMasteringParameters(const oxygen::MasteringParameters& params);
